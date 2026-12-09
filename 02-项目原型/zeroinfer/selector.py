@@ -1,0 +1,131 @@
+"""规则集选择：贪心集合覆盖。这是整个项目最值钱的一步。
+
+问题：从几百条候选规则里挑一个子集，使得
+  覆盖率（直出率）最大，且每条规则在**校准集**上的准确率不低于阈值。
+
+两个容易做错的地方：
+  1. precision 必须在**没参与挖掘的样本**上重算，否则虚高
+  2. 已覆盖的样本要移出候选池，否则会选出一堆重复规则
+"""
+
+from __future__ import annotations
+
+from .rule import Rule, RuleSet, normalize, score
+
+
+def select(
+    candidates: list[Rule],
+    mine_texts: list[str],
+    mine_golds: list[str],
+    calib_texts: list[str],
+    calib_golds: list[str],
+    labels: list[str],
+    min_confidence: float = 0.85,
+    target_coverage: float = 0.70,
+    max_rules: int = 60,
+) -> RuleSet:
+    """贪心集合覆盖。
+
+    min_confidence 比的是 **Wilson 置信下界**，不是 precision 点估计。
+    覆盖 3 条全对的规则 precision=1.0，但置信下界只有 0.44——
+    用点估计做门槛会让过拟合规则混进规则集。
+    """
+    # 去重 + 规范化：清掉重复词、逻辑矛盾的否定条件
+    seen: set[tuple] = set()
+    uniq: list[Rule] = []
+    for r in candidates:
+        r = normalize(r)
+        if not r.all_of:
+            continue  # 规范化后没有肯定条件，规则无意义
+        key = (r.label, r.all_of, r.none_of)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(r)
+
+    # 在校准集上重算 precision——挖掘集上的数字不可信
+    # 支持度门槛按校准集大小自适应：102 条上要求 8 条等于要 8% 覆盖率，
+    # 会把「发货」「退钱」这类完全合格的短规则全部卡掉。
+    min_support = max(3, int(0.03 * len(calib_texts)))
+    rescored: list[Rule] = []
+    for r in uniq:
+        s = score(r, calib_texts, calib_golds)
+        if s.support >= min_support and s.confidence >= min_confidence:
+            rescored.append(s)
+
+    # 贪心覆盖（带类别均衡）
+    # 纯按新增覆盖数贪心会偏袒多数类：正面的情感词集中、容易挖到高覆盖规则，
+    # 负面词分散、覆盖低，结果负面召回只有一半。加一层类别均衡权重，
+    # 让覆盖率落后的类别在后续轮次被优先补上。
+    from collections import Counter
+
+    chosen: list[Rule] = []
+    covered: set[int] = set()
+    n = len(calib_texts)
+    label_total = Counter(calib_golds)
+    label_covered: Counter = Counter()
+
+    # 贪心一直选到「没有规则能带来新覆盖」为止。
+    # target_coverage 只用于最后判断是否达标，不作为停止条件——
+    # 否则刚到 70% 就收手，明明还有规则能继续提升覆盖。
+    while len(chosen) < max_rules:
+        best: Rule | None = None
+        best_score = 0.0
+        best_hits: list[int] = []
+
+        for r in rescored:
+            if r in chosen:
+                continue
+            hits = [
+                i
+                for i, (text, gold) in enumerate(zip(calib_texts, calib_golds))
+                if i not in covered and r.matches(text) and gold == r.label
+            ]
+            if not hits:
+                continue
+
+            # 类别覆盖率越低，权重越高（1.0 ~ 2.0）
+            ratio = label_covered[r.label] / label_total[r.label] if label_total[r.label] else 1.0
+            weighted = len(hits) * (1.0 + (1.0 - ratio))
+            if weighted > best_score:
+                best_score = weighted
+                best = r
+                best_hits = hits
+
+        if best is None:
+            break  # 没有规则能带来新覆盖
+
+        chosen.append(best)
+        covered |= set(best_hits)
+        for i in best_hits:
+            label_covered[calib_golds[i]] += 1
+
+    # 剪枝：去掉对覆盖率没有贡献的规则（被后续规则完全遮蔽的）
+    final: list[Rule] = []
+    covered_final: set[int] = set()
+    for r in sorted(chosen, key=lambda x: -x.confidence):
+        own = {
+            i
+            for i, (text, gold) in enumerate(zip(calib_texts, calib_golds))
+            if r.matches(text) and gold == r.label
+        }
+        if own - covered_final:
+            final.append(r)
+            covered_final |= own
+
+    # 重新编号，按置信度降序
+    renamed = [
+        Rule(f"R{i:02d}", r.label, r.all_of, r.none_of, r.source, r.support, r.precision)
+        for i, r in enumerate(sorted(final, key=lambda x: -x.confidence), 1)
+    ]
+
+    return RuleSet(
+        rules=renamed,
+        labels=list(labels),
+        meta={
+            "n_candidates": len(candidates),
+            "n_after_rescore": len(rescored),
+            "n_selected": len(renamed),
+            "min_confidence": min_confidence,
+            "target_coverage": target_coverage,
+        },
+    )

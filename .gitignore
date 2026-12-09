@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.spec
+04-数据/**/*.csv
+04-数据/**/*.zip
+04-数据/**/*.jsonl
+04-数据/**/banking77/
+04-数据/**/modelscope-customer-intent/
+04-数据/**/weibo_senti_validation/
+04-数据/**/weibo_senti_run/
+04-数据/**/split/
+04-数据/**/split_weibo/
+release/*.exe
