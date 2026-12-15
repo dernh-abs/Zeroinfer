@@ -60,6 +60,8 @@ class Rule:
     source: str = "pattern"  # tree / pattern / llm
     support: int = 0
     precision: float = 0.0
+    # 加权模式（RuleFit 思路）下的 L1 权重。0 表示该规则没进最终模型。
+    weight: float = 0.0
 
     @property
     def confidence(self) -> float:
@@ -80,6 +82,19 @@ class RuleSet:
     delta: float = 0.85
     meta: dict = field(default_factory=dict)
 
+    @property
+    def weighted(self) -> bool:
+        return self.meta.get("mode") == "weighted"
+
+    def score(self, text: str) -> dict[str, float]:
+        """加权模式下的逐类得分。分数越高越像该类。"""
+        bias = self.meta.get("bias") or {}
+        s = {lb: float(bias.get(lb, 0.0)) for lb in self.labels}
+        for r in self.rules:
+            if r.weight and r.matches(text):
+                s[r.label] = s.get(r.label, 0.0) + r.weight
+        return s
+
     def predict(self, text: str) -> tuple[str | None, float, tuple[str, ...]]:
         """同 labels 命中取最高值；跨 labels 命中按票差决胜。
 
@@ -90,6 +105,20 @@ class RuleSet:
         规则一旦通过门槛就已经验证过了，运行时再打折就是重复惩罚。
         门槛严格 + 运行时宽松，两者分工不能混。
         """
+        # 加权模式：先算逐类得分，取 top1 与 top2 的差额作为置信度
+        if self.weighted:
+            s = self.score(text)
+            ranked = sorted(s.items(), key=lambda kv: -kv[1])
+            if not ranked:
+                return None, 0.0, ()
+            label, top = ranked[0]
+            second = ranked[1][1] if len(ranked) > 1 else 0.0
+            margin = top - second
+            ids = tuple(r.id for r in self.rules if r.weight and r.matches(text))
+            if margin < self.delta:
+                return None, round(margin, 3), ids
+            return label, round(margin, 3), ids
+
         hits = [r for r in self.rules if r.matches(text)]
         if not hits:
             return None, 0.0, ()
@@ -118,9 +147,18 @@ def normalize(rule: Rule) -> Rule:
     挖掘器（尤其是精化和三词组合）很容易产出这些，
     放行的话规则集里会出现永不命中的僵尸规则。
     """
-    all_of = tuple(sorted(set(rule.all_of)))
+    # 过滤纯标点与单字符：决策树/频繁模式常把 "?"、"。"、"的" 这类
+    # 无判别力的碎片分裂出来，它们只是树分裂的副产品，不是语义特征。
+    def _meaningful(tok: str) -> bool:
+        if len(tok) >= 2:
+            return True
+        # 单字符只保留汉字（"书"、"房"、"甜" 这类有实义）；
+        # 标点、数字、拉丁字母一律丢弃。
+        return len(tok) == 1 and "\u4e00" <= tok <= "\u9fff"
+
+    all_of = tuple(sorted({w for w in rule.all_of if _meaningful(w)}))
     none_of = []
-    for neg in sorted(set(rule.none_of)):
+    for neg in sorted({w for w in rule.none_of if _meaningful(w)}):
         # 肯定词是某个否定词的子串（要含「退款」却不能含「退款到」）→ 恒矛盾
         # 注意方向：必须查 pos in neg，不是 neg in pos。
         # 「退款到」不是「退款」的子串，但含「退款到」的文本必然含「退款」。

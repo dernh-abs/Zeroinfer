@@ -50,6 +50,8 @@ class Teacher(Protocol):
 
     def complete(self, system: str, user: str, temperature: float = 0.0) -> str: ...
 
+    def label_probs(self, texts: list[str], labels: list[str]) -> list[dict[str, float]]: ...
+
 
 class OpenAITeacher:
     """OpenAI 兼容端点，用标准库 urllib 直连，不依赖 openai 包。
@@ -303,7 +305,7 @@ def build_teacher(
     """spec 为 None 或 'mock' 时返回 MockTeacher，否则按模型名走真实端点。"""
     if not spec or spec.startswith("mock"):
         noise = 0.04
-        if ":" in spec:
+        if spec and ":" in spec:
             try:
                 noise = float(spec.split(":", 1)[1])
             except ValueError:

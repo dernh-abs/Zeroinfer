@@ -99,49 +99,60 @@ def main() -> int:
         (
             "01-check.png",
             "zeroinfer check — 可行性检测",
-            "$ zeroinfer check tickets.jsonl --label-field label --teacher qwen2.5:7b",
+            "$ zeroinfer check weibo_senti.jsonl --label-field label --teacher qwen2.5:7b --sample 120",
             [PY, "-X", "utf8", "-m", "zeroinfer.cli", "check",
-             "../04-数据/tickets.jsonl", "--label-field", "label",
+             "../04-数据/weibo_senti.jsonl", "--label-field", "label",
              "--teacher", "qwen2.5:7b", "--sample", "120"],
             {"ZEROINFER_BASE_URL": "http://localhost:11434/v1", "ZEROINFER_API_KEY": "ollama"},
+            40,
         ),
         (
             "02-fit.png",
-            "zeroinfer fit — 规则提取",
-            "$ zeroinfer fit tickets.jsonl --label-field label --out rules_tickets.py",
+            "zeroinfer fit — 规则提取（加权规则）",
+            "$ zeroinfer fit weibo_senti.jsonl --label-field label --out rules_weibo.py",
             [PY, "-X", "utf8", "-m", "zeroinfer.cli", "fit",
-             "../04-数据/tickets.jsonl", "--label-field", "label",
-             "--task", "电商工单分类", "--save-split", "../04-数据/split",
-             "--out", "rules_tickets.py"],
+             "../04-数据/weibo_senti.jsonl", "--label-field", "label",
+             "--task", "微博情感二分类", "--save-split", "../04-数据/split_weibo",
+             "--out", "rules_weibo.py"],
             None,
+            60,
         ),
         (
             "03-eval.png",
             "zeroinfer eval — 独立测试集评估",
-            "$ zeroinfer eval rules_tickets.py --test split/test.jsonl --confusion",
+            "$ zeroinfer eval rules_weibo.py --test split_weibo/test.jsonl --confusion",
             [PY, "-X", "utf8", "-m", "zeroinfer.cli", "eval",
-             "rules_tickets.py", "--test", "../04-数据/split/test.jsonl", "--confusion"],
+             "rules_weibo.py", "--test", "../04-数据/split_weibo/test.jsonl", "--confusion"],
             None,
+            48,
         ),
         (
             "04-inspect.png",
-            "zeroinfer inspect — 逐条审查规则",
-            "$ zeroinfer inspect rules_tickets.py",
-            [PY, "-X", "utf8", "-m", "zeroinfer.cli", "inspect", "rules_tickets.py"],
+            "zeroinfer inspect — 规则全表（按权重排序）",
+            "$ zeroinfer inspect rules_weibo.py",
+            [PY, "-X", "utf8", "-m", "zeroinfer.cli", "inspect", "rules_weibo.py"],
             None,
+            42,
         ),
         (
             "05-inspect-rule.png",
             "zeroinfer inspect --rule — 单条规则详情",
-            "$ zeroinfer inspect rules_tickets.py --rule R01 --test split/test.jsonl",
-            [PY, "-X", "utf8", "-m", "zeroinfer.cli", "inspect", "rules_tickets.py",
-             "--rule", "R01", "--test", "../04-数据/split/test.jsonl"],
+            "$ zeroinfer inspect rules_weibo.py --rule P1477 --test split_weibo/test.jsonl",
+            [PY, "-X", "utf8", "-m", "zeroinfer.cli", "inspect", "rules_weibo.py",
+             "--rule", "P1477", "--test", "../04-数据/split_weibo/test.jsonl"],
             None,
+            40,
         ),
     ]
 
-    for fname, title, prompt, cmd, env in jobs:
+    for fname, title, prompt, cmd, env, max_lines in jobs:
         output = run(cmd, env)
+        out_lines = output.splitlines()
+        if max_lines and len(out_lines) > max_lines:
+            keep = max_lines - 2
+            output = "\n".join(
+                out_lines[:keep] + [f"  … 共 {len(out_lines)} 行，此处展示前 {keep} 行"]
+            )
         render(title, prompt, output, OUT / fname)
 
     print(f"\n  已输出到 {OUT}\n")

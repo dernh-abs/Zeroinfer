@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 import sys
 from pathlib import Path
 
+from . import audit as au
 from . import dataset as ds
 from . import feasibility as fz
 from .teacher import build_teacher
@@ -63,10 +65,16 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"\n  建议：补到 {args.min_samples} 条以上再跑。\n")
         return 2
 
-    try:
-        teacher = build_teacher(args.teacher, args.base_url, args.api_key, args.concurrency)
-    except RuntimeError as e:
-        print(_c(f"\n  × {e}\n", RED))
+    # 不传 --teacher 也能跑：只做词级基线检查，不测老师
+    teacher = None
+    if args.teacher:
+        try:
+            teacher = build_teacher(args.teacher, args.base_url, args.api_key, args.concurrency)
+        except RuntimeError as e:
+            print(_c(f"\n  × {e}\n", RED))
+            return 1
+    elif args.label_field is None:
+        print(_c("\n  × 数据没有标签时必须指定 --teacher 现场标注。\n", RED))
         return 1
 
     # 无标签则由老师现场标注
@@ -103,7 +111,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
     print(f"  样本  {report.n_samples} 条 · {report.n_labels} 类（{dist_str}）")
     print(f"  标签  {label_source}")
     mode_desc = "1 次调用读概率熵" if report.stability_mode == "entropy" else f"{args.consistency_runs} 轮自一致性"
-    print(f"  老师  {teacher.name} · {mode_desc}")
+    teacher_desc = teacher.name if teacher else "未指定（仅词级基线）"
+    print(f"  老师  {teacher_desc} · {mode_desc}")
     print(f"\n  {SEP}")
 
     if report.entropy is not None:
@@ -132,6 +141,21 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if fz.BASELINE_WARN <= b < fz.BASELINE_GO:
         tag = "▼ 勉强"
     print(f"  逻辑回归基线    {b:>6.1%}    {tag}")
+
+    # 强特征覆盖率：只回答「有没有词能单独达到 95% 精度」，
+    # 不预测最终直出率（实测会双向失真，见 feasibility.rule_reachability 注释）
+    r = getattr(report, "rule_reach", None)
+    if r is not None:
+        if r >= 0.55:
+            rtag = _c("√ 有强词可用", GREEN)
+        elif r >= 0.20:
+            rtag = _c("▼ 强词不足", YELLOW)
+        else:
+            rtag = _c("× 几乎无强词", RED)
+        print(f"  强特征覆盖率    {r:>6.1%}    {rtag}   （单词达 95% 精度的占比 · 仅参考）")
+        if getattr(report, "rule_reach_by_label", None):
+            worst = [f"{k}{v:.0%}" for k, v in sorted(report.rule_reach_by_label.items(), key=lambda kv: kv[1])[:3]]
+            print(f"  最难覆盖的类别  {' / '.join(worst)}")
     print(f"  {SEP}\n")
 
     fails = getattr(teacher, "parse_failures", [])
@@ -165,6 +189,279 @@ def _cmd_check(args: argparse.Namespace) -> int:
             cmd += f" --label-field {args.label_field}"
         print(_c(f"\n{cmd}", DIM))
 
+    print()
+    return report.exit_code
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    """一条命令跑完：读数据 → 训练规则 → 批量判定 → 写结果。
+
+    这是把八个命令包装成的「产品形态」：用户只给数据和一条质量要求，
+    拿回处理后的数据 + 一行摘要。中间怎么挖规则、怎么回退是黑盒，
+    但每条判定都带 source 和 rules，需要时能查。
+    """
+    import time
+
+    from . import codegen, confidence, selector
+    from .miners import pattern as pat
+    from .miners import tree as tree_miner
+
+    started = time.perf_counter()
+
+    # ── 质量要求 → 具体阈值 ────────────────────────────────────
+    presets = {
+        "accurate": (0.98, 0.30),   # 准确率优先
+        "balanced": (0.95, 0.70),   # 默认
+        "coverage": (0.90, 0.90),   # 覆盖优先
+    }
+    req = getattr(args, "requirement", "balanced")
+    min_prec, target_cov = presets.get(req, presets["balanced"])
+    if args.min_precision > 0:
+        min_prec = args.min_precision
+    if args.target_coverage > 0:
+        target_cov = args.target_coverage
+
+    # ── 读数据：原行与 Sample 严格对齐，输出时才能带上原始字段 ──
+    path = Path(args.data)
+    if not path.exists():
+        print(_c(f"\n  × 找不到数据文件：{path}\n", RED))
+        return 1
+
+    raw_rows: list[dict] = []
+    samples: list[ds.Sample] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        text = str(obj.get(args.text_field) or "").strip()
+        if not text:
+            continue
+        label = str(obj.get(args.label_field) or "").strip() or None
+        raw_rows.append(obj)
+        samples.append(ds.Sample(id=str(obj.get("id", len(samples))), text=text, label=label))
+
+    if len(samples) < 100:
+        print(_c(f"\n  × 样本太少（{len(samples)} 条），至少要 100 条才能训练。\n", RED))
+        return 1
+
+    labels = sorted({s.label for s in samples if s.label})
+    if len(labels) < 2:
+        print(_c("\n  × 需要至少 2 个类别，且每行都要有标签。\n", RED))
+        print("  没有标签的数据请先用 zeroinfer annotate 预标注并人工复核。")
+        return 1
+
+    dist = Counter(s.label for s in samples)
+    thin = [f"{k}({v})" for k, v in dist.items() if v < 20]
+    if thin:
+        print(_c(f"  [!] 这些类别样本偏少，规则可能学不出来：{', '.join(thin)}", YELLOW))
+
+    req_desc = {"accurate": "准确率优先", "balanced": "均衡", "coverage": "覆盖优先"}[req]
+    print("\n  ZeroInfer · 批量处理\n")
+    print(f"  输入    {path} · {len(samples)} 条 · {len(labels)} 类")
+    print(f"  要求    {req_desc}（准确率 ≥{min_prec:.0%}，目标覆盖 ≥{target_cov:.0%}）")
+    print(f"  {SEP}")
+
+    # ── [1/3] 训练规则 ────────────────────────────────────────
+    mine_s, calib_s, test_s = ds.stratified_split(samples, seed=args.seed)
+    mine_t = [s.text for s in mine_s]
+    mine_g = [s.label for s in mine_s]
+    calib_t = [s.text for s in calib_s]
+    calib_g = [s.label for s in calib_s]
+
+    cands = tree_miner.mine(mine_t, mine_g, labels)
+    cands += pat.mine(mine_t, mine_g, labels, min_precision=0.55, max_terms=3)
+    if not cands:
+        print(_c("  × 挖不出任何候选规则，这个任务不适合规则化。\n", RED))
+        return 4
+
+    rs = selector.select_weighted(
+        cands, mine_t, mine_g, calib_t, calib_g, labels, C=getattr(args, "weights_c", 1.0)
+    )
+    if not rs.rules:
+        print(_c("  × 校准集上没有任何规则带信号。\n", RED))
+        print("  建议先用 zeroinfer check 确认这个任务值不值得做。")
+        return 4
+
+    rows = confidence.scan_margin(rs, calib_t, calib_g)
+    rs.delta = confidence.choose_margin(rows, target_cov, min_prec)
+    print(f"  [1/3] 训练规则   候选 {len(cands)} → 加权保留 {len(rs.rules)} 条 · δ={rs.delta}")
+
+    # ── [2/3] 批量判定 ────────────────────────────────────────
+    teacher = None
+    if getattr(args, "fallback", "abstain") == "teacher":
+        teacher = build_teacher(args.teacher, args.base_url, args.api_key, args.concurrency)
+        if teacher is None:
+            print(_c("  × 选择 teacher 回退但没有可用的老师模型。\n", RED))
+            return 1
+
+    results: list[tuple[str | None, float, str, tuple[str, ...]]] = []
+    pending: list[int] = []
+    for i, s in enumerate(samples):
+        label, margin, ids = rs.predict(s.text)
+        if label is None:
+            pending.append(i)
+            results.append((None, margin, "abstain", ids))
+        else:
+            results.append((label, margin, "rules", ids))
+
+    if teacher is not None and pending:
+        texts = [samples[i].text for i in pending]
+        filled = teacher.label(texts, labels)
+        for idx, lb in zip(pending, filled):
+            _, margin, _, ids = results[idx]
+            results[idx] = (lb, margin, "fallback", ids)
+
+    n_direct = sum(1 for r in results if r[2] == "rules")
+    n_fallback = sum(1 for r in results if r[2] == "fallback")
+    n_abstain = sum(1 for r in results if r[2] == "abstain")
+    cov = n_direct / len(samples)
+    tail = f" · 回退模型 {n_fallback}" if n_fallback else ""
+    print(
+        f"  [2/3] 批量判定   直出 {n_direct}（{cov:.1%}）"
+        f" · 待复核 {n_abstain}{tail}"
+    )
+
+    # ── [3/3] 写结果 ──────────────────────────────────────────
+    out = Path(args.out or (path.parent / f"{path.stem}-result.jsonl"))
+    with out.open("w", encoding="utf-8") as f:
+        for obj, (label, margin, source, ids) in zip(raw_rows, results):
+            row = dict(obj)
+            row["prediction"] = label
+            row["confidence"] = margin
+            row["source"] = source           # rules / fallback / abstain
+            row["rules"] = list(ids)         # 命中的规则 id，可追溯
+            row["needs_review"] = label is None
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    print(f"  [3/3] 结果输出   {out} · {len(results)} 行")
+    print(f"  {SEP}")
+
+    # ── 验收：只在 hold-out 上算，训练过的样本不算 ──────────────
+    test_texts = {s.text for s in test_s}
+    hit = [i for i, s in enumerate(samples) if s.text in test_texts]
+    if hit:
+        direct_right = sum(
+            1 for i in hit if results[i][2] == "rules" and results[i][0] == samples[i].label
+        )
+        total_right = sum(1 for i in hit if results[i][0] == samples[i].label)
+        n_direct_test = sum(1 for i in hit if results[i][2] == "rules")
+        if n_direct_test:
+            print(f"  直出准确率   {direct_right / n_direct_test:>6.1%}   （{len(hit)} 条 hold-out 上）")
+        print(f"  覆盖率       {cov:>6.1%}   （回退 {n_abstain + n_fallback} 条）")
+        if n_fallback:
+            # 只有真让模型兜底时，「全量准确率」才有意义
+            print(f"  全量准确率   {total_right / len(hit):>6.1%}   （直出 + 模型兜底）")
+        elif n_abstain:
+            print(f"  {_c('回退部分未判定，故不报全量准确率——加了 --fallback teacher 才有。', DIM)}")
+
+    print(f"  耗时         {time.perf_counter() - started:.1f}s")
+    print()
+    if n_abstain:
+        print(f"  {_c(f'待复核的 {n_abstain} 条已标记 needs_review=true，可以用 --fallback teacher 让模型兜底。', DIM)}")
+    print(f"  {_c('每条判定都带 source 和 rules，需要追依据时看这两个字段。', DIM)}")
+    print()
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    """数据体检：训练之前先看这份数据能不能用。"""
+    try:
+        samples = ds.load_jsonl(args.data, args.text_field, args.label_field)
+    except (FileNotFoundError, ValueError) as e:
+        print(_c(f"\n  × {e}\n", RED))
+        return 1
+
+    test_samples = None
+    if args.test:
+        try:
+            test_samples = ds.load_jsonl(args.test, args.text_field, args.label_field)
+        except (FileNotFoundError, ValueError) as e:
+            print(_c(f"\n  × 测试集读取失败：{e}\n", RED))
+            return 1
+
+    if args.rules and not Path(args.rules).exists():
+        print(_c(f"\n  × 找不到规则文件：{args.rules}\n", RED))
+        return 1
+
+    report = au.run(
+        samples,
+        path=args.data,
+        rules_path=args.rules,
+        test=test_samples,
+        min_conf=args.min_conf,
+        top=args.top,
+    )
+
+    if args.json:
+        payload = {
+            "path": report.path,
+            "n_samples": report.n_samples,
+            "n_labels": report.n_labels,
+            "distribution": report.distribution,
+            "length": report.length,
+            "duplicates": report.duplicates,
+            "dirty": report.dirty,
+            "noise": report.noise,
+            "leak": report.leak,
+            "verdict": report.verdict,
+            "findings": [f.__dict__ for f in report.findings],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return report.exit_code
+
+    # ── 终端输出 ──
+    print("\n  ZeroInfer · 数据体检\n")
+    dist_str = " / ".join(f"{k} {v}" for k, v in list(report.distribution.items())[:6])
+    print(f"  数据  {report.path}")
+    print(f"  规模  {report.n_samples} 条 · {report.n_labels} 类（{dist_str}）")
+    lg = report.length
+    print(f"  长度  P50 {lg['p50']:.0f} · P95 {lg['p95']:.0f} · 最长 {lg['max']:.0f}")
+    if report.noise:
+        print(f"  噪声  用 {args.rules} 反查（置信 ≥{report.noise['min_conf']}）")
+    if report.leak:
+        print(f"  泄漏  对照测试集 {report.leak['n_test']} 条")
+    print(f"\n  {SEP}")
+
+    icon = {"pass": ("√", GREEN), "warn": ("▼", YELLOW), "fail": ("×", RED)}
+    for f in report.findings:
+        mark, color = icon[f.level]
+        print(f"  {_c(mark, color)} {f.title}")
+        if f.detail:
+            print(f"    {_c(f.detail, DIM)}")
+        for item in f.items:
+            print(f"      · {item}")
+
+    print(f"\n  {SEP}")
+
+    # 噪声样本单列，这是最有用的东西
+    if report.noise and report.noise["samples"]:
+        print("\n  疑似错标（规则高置信判定与标签不符，建议人工复核）：\n")
+        for s in report.noise["samples"][: args.top]:
+            tag = "  [语境盲区]" if s.get("context_risk") else ""
+            print(f"    #{s['index']}  标签={s['label']}  规则判={s['pred']}（{s['conf']}）{','.join(s['rules'])}{tag}")
+            print(f"      {s['text']}")
+        nz = report.noise
+        print(
+            f"    共 {nz['likely']} 条疑似真错标 · {nz['context_blind']} 条语境盲区"
+            f"（关键词只在转发内容里，不是数据问题）"
+        )
+        print()
+
+    n_fail = sum(1 for f in report.findings if f.level == "fail")
+    n_warn = sum(1 for f in report.findings if f.level == "warn")
+    if n_fail:
+        print(_c(f"\n  结论：不建议直接训练（{n_fail} 项严重问题）\n", RED))
+    elif n_warn:
+        print(_c(f"\n  结论：可以训练，但有 {n_warn} 项建议处理\n", YELLOW))
+    else:
+        print(_c("\n  结论：数据干净，可以训练\n", GREEN))
+
+    if not args.rules:
+        print(f"  {_c('提示：传 --rules 可以用规则集反查标签噪声', DIM)}")
+    if not args.test:
+        print(f"  {_c('提示：传 --test 可以检查训练/测试集是否泄漏', DIM)}")
     print()
     return report.exit_code
 
@@ -270,43 +567,84 @@ def _cmd_fit(args: argparse.Namespace) -> int:
         print("  建议：任务可能不适合规则化，先跑 check 确认。")
         return 4
 
-    # [3/5] 贪心选择
-    rs = selector.select(
-        candidates,
-        mine_t,
-        mine_g,
-        calib_t,
-        calib_g,
-        labels,
-        min_confidence=args.min_confidence,
-        target_coverage=args.target_coverage,
-        max_rules=args.max_rules,
-    )
-    print(
-        f"  [3/5] 规则选择      重算后合格 {rs.meta['n_after_rescore']} 条 → "
-        f"贪心覆盖保留 {len(rs.rules)} 条"
-    )
+    # [3/5] 规则选择
+    # 规则数上限：0 = 不限制。
+    # 截断会破坏 bias 一致性——实测电商情感从 440 条截到 60 条，直出率 74% → 7.8%。
+    # 可审计性靠 explain(top=N) 保证，不靠砍规则。
+    if args.max_rules > 0:
+        max_rules = args.max_rules
+    else:
+        max_rules = 0 if not getattr(args, "no_weights", False) else 60
+
+    if getattr(args, "no_weights", False):
+        rs = selector.select(
+            candidates,
+            mine_t,
+            mine_g,
+            calib_t,
+            calib_g,
+            labels,
+            min_confidence=args.min_confidence,
+            target_coverage=args.target_coverage,
+            max_rules=args.max_rules,
+        )
+        print(
+            f"  [3/5] 规则选择      重算后合格 {rs.meta['n_after_rescore']} 条 → "
+            f"贪心覆盖保留 {len(rs.rules)} 条（硬投票）"
+        )
+    else:
+        rs = selector.select_weighted(
+            candidates,
+            mine_t,
+            mine_g,
+            calib_t,
+            calib_g,
+            labels,
+            max_rules=max_rules,
+            C=getattr(args, "weights_c", 1.0),
+        )
+        if rs.rules:
+            print(
+                f"  [3/5] 规则选择      重算后合格 {rs.meta['n_after_rescore']} 条 → "
+                f"L1 非零权重 {rs.meta['n_after_l1']} 条 → 保留 {len(rs.rules)} 条（加权）"
+            )
+        else:
+            print("  [3/5] 规则选择      L1 没有留下任何规则")
 
     if not rs.rules:
-        from .rule import min_support_for
+        print(_c("\n  × 没有规则可用。\n", RED))
+        if getattr(args, "no_weights", False):
+            from .rule import min_support_for
 
-        need = min_support_for(args.min_confidence)
-        print(_c("\n  × 没有规则能在校准集上达到置信度门槛。\n", RED))
-        print(f"  门槛 {args.min_confidence} 意味着每条规则至少要覆盖 {need} 条校准样本且全对。")
-        print(f"  当前校准集只有 {len(calib_t)} 条，单条规则最多覆盖 {len(calib_t)} 条。")
-        print("\n  三个可选方向：")
-        print(f"    1. 降门槛：--min-confidence {max(0.5, args.min_confidence - 0.25):.2f}")
-        print(f"    2. 扩样本：校准集需 ≥ {need * 6} 条（保证每条规则有足够覆盖）")
-        print("    3. 换任务：这个任务可能不适合规则化，先跑 check 确认")
+            need = min_support_for(args.min_confidence)
+            print(f"  门槛 {args.min_confidence} 意味着每条规则至少要覆盖 {need} 条校准样本且全对。")
+            print(f"  当前校准集只有 {len(calib_t)} 条。")
+            print("\n  三个可选方向：")
+            print(f"    1. 降门槛：--min-confidence {max(0.5, args.min_confidence - 0.25):.2f}")
+            print("    2. 改用默认的加权模式（去掉 --no-weights）")
+            print("    3. 换任务：这个任务可能不适合规则化，先跑 check 确认")
+        else:
+            print("  校准集里没有任何词级规则带信号。先跑 check 确认这个任务值不值得做。")
         return 4
 
     # [4/5] 阈值校准
-    rows = confidence.scan(rs, calib_t, calib_g)
-    if args.delta == "auto":
-        rs.delta = confidence.choose(rows, args.target_coverage, args.min_precision)
+    if rs.weighted:
+        rows = confidence.scan_margin(rs, calib_t, calib_g)
+        if args.delta == "auto":
+            rs.delta = confidence.choose_margin(
+                rows, args.target_coverage, args.min_precision
+            )
+        else:
+            rs.delta = float(args.delta)
+        print(f"  [4/5] margin 校准   δ = {rs.delta}")
+        rs.meta["curve"] = rows
     else:
-        rs.delta = float(args.delta)
-    print(f"  [4/5] 置信度校准    δ = {rs.delta}")
+        rows = confidence.scan(rs, calib_t, calib_g)
+        if args.delta == "auto":
+            rs.delta = confidence.choose(rows, args.target_coverage, args.min_precision)
+        else:
+            rs.delta = float(args.delta)
+        print(f"  [4/5] 置信度校准    δ = {rs.delta}")
 
     # [5/5] 生成代码
     ev = verify.evaluate(rs, test_t, test_g)
@@ -329,7 +667,25 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     print(f"  直出率        {ev.coverage:>6.1%}    命中 {ev.n_direct}/{ev.n} 条")
     print(f"  直出准确率    {ev.precision:>6.1%}")
     print(f"  规则数        {len(rs.rules)}")
+    mode_desc = "加权规则（L1）" if rs.weighted else "硬投票（贪心）"
+    print(f"  组合方式      {mode_desc}")
     print(f"  {SEP}\n")
+
+    # 决策曲线：让用户自己挑工作点，而不是我们替他定「70% 达标」
+    curve = rs.meta.get("curve") or []
+    if rs.weighted and curve:
+        print("  覆盖率-准确率权衡（校准集上扫 margin 阈值）：\n")
+        print(f"    {'margin≥':>8} {'覆盖率':>8} {'直出准确率':>10} {'命中':>7}")
+        print(f"    {'-' * 38}")
+        marks = [r for r in curve if r["coverage"] > 0]
+        step = max(1, len(marks) // 6)
+        for r in marks[::step]:
+            star = "  ← 当前" if abs(r["tau"] - rs.delta) < 1e-9 else ""
+            print(
+                f"    {r['tau']:>8.2f} {r['coverage']:>7.1%} "
+                f"{r['precision']:>9.1%} {r['n']:>7}{star}"
+            )
+        print()
 
     coverage_ok = ev.coverage >= args.target_coverage
     precision_ok = ev.precision >= args.min_precision
@@ -515,6 +871,56 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0 if ok else 4
 
 
+def _inspect_weighted(args: argparse.Namespace, mod, rules: list) -> int:
+    """加权产物的审查：RULES 是 (id, 权重, 标签, 必含, 禁含, 来源) 六元组。
+
+    硬投票产物是七元组（含 precision/support），改加权后 inspect 忘了同步，
+    曾直接 ValueError。这里按产物形状分流。
+    """
+    if args.rule:
+        target = next((r for r in rules if r[0] == args.rule), None)
+        if target is None:
+            print(_c(f"\n  × 找不到规则 {args.rule}\n", RED))
+            print("  可用规则：" + ", ".join(r[0] for r in rules[:12]) + " ...")
+            return 2
+        rid, w, label, all_of, none_of, source = target
+        print(f"\n  {rid} → {label}    权重 {w:+.3f}    来源 {source}\n")
+        if all_of:
+            print(f"    if  全部包含 {list(all_of)}")
+        if none_of:
+            print(f"    and 任一不包含 {list(none_of)}")
+        print(f"    then {label} 加 {w:+.3f} 分")
+        if args.test:
+            samples = ds.load_jsonl(args.test, args.text_field, args.label_field)
+            hit, miss = [], []
+            for s in samples:
+                if all(k in s.text for k in all_of) and not any(k in s.text for k in none_of):
+                    (hit if s.label == label else miss).append(s)
+            print(f"\n  命中 {len(hit)} 条正确 · {len(miss)} 条错误")
+            for s in miss[:5]:
+                print(f"    × {s.text[:44]}    真实 = {s.label}")
+        print()
+        return 0
+
+    order = sorted(rules, key=lambda r: -abs(r[1]))
+    if args.worst:
+        order = order[-args.worst:]
+        print(f"\n  权重最小的 {args.worst} 条规则\n")
+    else:
+        print(f"\n  {args.rules} · {len(rules)} 条规则 · δ = {mod.DELTA} · 加权模式（按 |权重| 排序）\n")
+    print(f"  {'ID':<8}{'权重':>9}  {'标签':<8}条件")
+    print("  " + "─" * 62)
+    for rid, w, label, all_of, none_of, source in order:
+        cond = "+".join(all_of) or "(空)"
+        if none_of:
+            cond += "  -" + " -".join(none_of)
+        print(f"  {rid:<8}{w:>+9.3f}  {label:<8}{cond}")
+    if order:
+        print(f"\n  → zeroinfer inspect {args.rules} --rule {order[0][0]}")
+    print()
+    return 0
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     """逐条审查规则。这是「这是代码不是模型」的证据。"""
     try:
@@ -525,6 +931,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     rules = list(mod.RULES)
     confs = list(getattr(mod, "CONF", []))
+
+    # 加权产物 RULES 是六元组；硬投票是七元组。按形状分流。
+    if rules and len(rules[0]) == 6:
+        return _inspect_weighted(args, mod, rules)
 
     if args.rule:
         target = next((r for r in rules if r[0] == args.rule), None)
@@ -633,10 +1043,13 @@ def _cmd_export(args: argparse.Namespace) -> int:
         "delta": mod.DELTA,
         "n_rules": len(mod.RULES),
         "rules": [
-            {
-                "id": r[0], "label": r[1], "precision": r[2], "support": r[3],
-                "all_of": list(r[4]), "none_of": list(r[5]), "source": r[6],
-            }
+            (
+                {"id": r[0], "weight": r[1], "label": r[2], "all_of": list(r[3]),
+                 "none_of": list(r[4]), "source": r[5]}
+                if len(r) == 6 else
+                {"id": r[0], "label": r[1], "precision": r[2], "support": r[3],
+                 "all_of": list(r[4]), "none_of": list(r[5]), "source": r[6]}
+            )
             for r in mod.RULES
         ],
         "dependencies": [],
@@ -712,6 +1125,44 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--json", action="store_true", help="机器可读输出")
     c.set_defaults(func=_cmd_check)
 
+    r = sub.add_parser("run", help="一条命令跑完：训练规则 + 批量判定 + 写结果")
+    r.add_argument("data", help="带标签的 JSONL 数据文件")
+    r.add_argument("--text-field", default="text", help="文本字段名")
+    r.add_argument("--label-field", default="label", help="标签字段名（run 必须有标签）")
+    r.add_argument("--out", default=None, help="结果文件；默认 <数据名>-result.jsonl")
+    r.add_argument(
+        "--requirement",
+        choices=["accurate", "balanced", "coverage"],
+        default="balanced",
+        help="质量要求：accurate 准确率优先 / balanced 均衡 / coverage 覆盖优先",
+    )
+    r.add_argument("--min-precision", type=float, default=0, help="覆盖 requirement：直出准确率下限")
+    r.add_argument("--target-coverage", type=float, default=0, help="覆盖 requirement：目标覆盖率")
+    r.add_argument(
+        "--fallback",
+        choices=["abstain", "teacher"],
+        default="abstain",
+        help="规则判不了时怎么办：abstain 标待复核（默认）/ teacher 调模型兜底",
+    )
+    r.add_argument("--teacher", default=None, help="回退用的模型名")
+    r.add_argument("--base-url", default=None)
+    r.add_argument("--api-key", default=None)
+    r.add_argument("--concurrency", type=int, default=4)
+    r.add_argument("--weights-c", type=float, default=1.0, help="L1 正则强度倒数")
+    r.add_argument("--seed", type=int, default=42, help="切分随机种子")
+    r.set_defaults(func=_cmd_run)
+
+    u = sub.add_parser("audit", help="数据体检：训练前查重复、脏数据、标签噪声、测试集泄漏")
+    u.add_argument("data", help="要体检的 JSONL 数据文件")
+    u.add_argument("--text-field", default="text", help="文本字段名")
+    u.add_argument("--label-field", default="label", help="标签字段名")
+    u.add_argument("--rules", default=None, help="生成的 rules.py；传了才能反查标签噪声")
+    u.add_argument("--test", default=None, help="测试集 JSONL；传了才检查训练/测试泄漏")
+    u.add_argument("--min-conf", type=float, default=0.90, help="噪声反查用的规则置信度下限")
+    u.add_argument("--top", type=int, default=10, help="最多列出多少条疑似错标")
+    u.add_argument("--json", action="store_true", help="输出 JSON")
+    u.set_defaults(func=_cmd_audit)
+
     a = sub.add_parser("annotate", help="用老师生成待人工复核的标签草稿")
     a.add_argument("data", help="未标注 JSONL 文件")
     a.add_argument("--text-field", default="text")
@@ -733,10 +1184,29 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument(
         "--min-confidence",
         type=float,
-        default=0.60,
-        help="规则置信度下界门槛（Wilson）。0.85 需要每条规则覆盖 ≥22 条校准样本",
+        default=0.85,
+        help=(
+            "规则置信度的 Wilson 下界门槛。0.85 = 有 95% 把握认为该规则准确率≥85%%；"
+            "降到 0.60 会让 70%% 准确率的垃圾规则混进规则集"
+        ),
     )
-    f.add_argument("--max-rules", type=int, default=60)
+    f.add_argument(
+        "--max-rules",
+        type=int,
+        default=0,
+        help="规则数上限；0 = 不限制（推荐，截断会让 bias 失配、覆盖率崩塌）",
+    )
+    f.add_argument(
+        "--no-weights",
+        action="store_true",
+        help="退回硬投票（贪心覆盖 + Wilson 门槛），用于和新模式对照",
+    )
+    f.add_argument(
+        "--weights-c",
+        type=float,
+        default=1.0,
+        help="L1 正则强度的倒数：越小规则越少越保守（加权模式）",
+    )
     f.add_argument("--delta", default="auto", help="置信度阈值；auto = 校准集扫描")
     f.add_argument("--min-precision", type=float, default=0.95, help="δ 扫描时的直出准确率下限")
     f.add_argument("--teacher", default=None, help="路径 C 用的老师模型；不传则跳过路径 C")

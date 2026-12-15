@@ -20,6 +20,26 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 APP_TITLE = "ZeroInfer 本地工作台"
 NO_LABEL = "（无标签）"
 
+# ── 设计令牌（改这里就能整体换肤）────────────────────────────────
+FONT = "Microsoft YaHei UI"
+MONO = "Consolas"
+
+BG = "#F1F5F9"          # 页面底色
+CARD = "#FFFFFF"        # 卡片
+BORDER = "#D6DEE8"      # 卡片描边
+BORDER_SOFT = "#E8EEF5"
+
+INK = "#0F172A"         # 主文字
+INK_MID = "#475569"     # 次文字
+INK_DIM = "#94A3B8"     # 辅助文字
+
+ACCENT = "#2563EB"      # 主色
+ACCENT_DARK = "#1D4ED8"
+ACCENT_SOFT = "#EFF6FF"
+OK = "#059669"
+WARN = "#D97706"
+LOG_BG = "#0F172A"
+
 
 def _read_rows(path: Path, limit: int | None = None) -> tuple[list[str], list[dict]]:
     """Read only enough rows for preview, keeping source fields intact."""
@@ -146,7 +166,7 @@ class ReviewWindow(tk.Toplevel):
         ttk.Label(
             root,
             text="快捷键：Ctrl+Enter 确认本页；Ctrl+Shift+Enter 确认全部待复核。确认前请先检查老师建议标签。",
-            style="Sub.TLabel",
+            style="Muted.TLabel",
         ).pack(anchor="w", pady=(7, 0))
 
     def _filtered_indices(self) -> list[int]:
@@ -288,8 +308,8 @@ class ZeroInferGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1120x820")
-        self.root.minsize(920, 680)
+        self.root.geometry("1280x900")
+        self.root.minsize(1040, 720)
         self.temp = tempfile.TemporaryDirectory(prefix="zeroinfer-")
         self.temp_root = Path(self.temp.name)
         self.log_queue: queue.Queue[str] = queue.Queue()
@@ -297,6 +317,9 @@ class ZeroInferGUI:
         self.active_process: subprocess.Popen | None = None
         self.busy = False
         self.pending_draft_path: Path | None = None
+        self._queue: list[tuple[list[str], str, str | None]] = []
+        self._pipeline_steps: list[str] = []
+        self._stopped_by_user = False
 
         self.data_path = tk.StringVar()
         self.text_field = tk.StringVar(value="text")
@@ -310,6 +333,10 @@ class ZeroInferGUI:
         self.test_text_field = tk.StringVar(value="text")
         self.test_label_field = tk.StringVar(value="label")
         self.output_path = tk.StringVar()
+        # 一键处理（run 命令）用的三个变量
+        self.requirement = tk.StringVar(value="均衡 balanced")
+        self.result_path = tk.StringVar()
+        self.export_fallback = tk.BooleanVar(value=False)
         self.target_coverage = tk.StringVar(value="0.50")
         self.min_precision = tk.StringVar(value="0.95")
         self.sample_count = tk.StringVar(value="200")
@@ -317,7 +344,6 @@ class ZeroInferGUI:
         self.chat_input = tk.StringVar()
         self.auto_review = tk.BooleanVar(value=False)
         self.pending_annotation_output: str | None = None
-        self.advanced_visible = False
         self.data_fields: list[str] = []
         self.test_fields: list[str] = []
         self._style()
@@ -330,221 +356,646 @@ class ZeroInferGUI:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("TFrame", background="#f5f7fb")
-        style.configure("TLabel", background="#f5f7fb", foreground="#1f2937", font=("Segoe UI", 9))
-        style.configure("Title.TLabel", font=("Segoe UI Semibold", 20), foreground="#14213d")
-        style.configure("Sub.TLabel", font=("Segoe UI", 10), foreground="#5b6475")
-        style.configure("StepActive.TLabel", font=("Segoe UI Semibold", 10), foreground="#1c5bd6")
-        style.configure("Card.TLabelframe", background="#ffffff", bordercolor="#d7deeb")
-        style.configure("Card.TLabelframe.Label", background="#ffffff", foreground="#22345d", font=("Segoe UI Semibold", 10))
-        style.configure("TButton", padding=(10, 6))
-        style.configure("Accent.TButton", background="#1c5bd6", foreground="#ffffff", padding=(12, 7))
-        style.map("Accent.TButton", background=[("active", "#1549b3"), ("disabled", "#aebbd1")])
-        style.configure("TNotebook", background="#f5f7fb", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 9), font=("Segoe UI Semibold", 9))
+
+        style.configure(".", font=(FONT, 9), background=BG, foreground=INK)
+        style.configure("TFrame", background=BG)
+        style.configure("TLabel", background=BG, foreground=INK_MID)
+
+        # 输入控件：统一描边与内边距，避免默认无边框直接贴背景
+        style.configure(
+            "TEntry",
+            fieldbackground=CARD,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            padding=(8, 5),
+        )
+        style.configure(
+            "TCombobox",
+            fieldbackground=CARD,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            arrowsize=14,
+            padding=(6, 4),
+        )
+        style.map("TCombobox", fieldbackground=[("readonly", CARD)])
+
+        # 按钮：主按钮实心，次按钮白底描边
+        style.configure(
+            "TButton",
+            background=CARD,
+            foreground=INK_MID,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            padding=(12, 6),
+            font=(FONT, 9),
+            relief="flat",
+        )
+        style.map(
+            "TButton",
+            background=[("active", "#F8FAFC"), ("disabled", "#F1F5F9")],
+            foreground=[("disabled", INK_DIM)],
+        )
+        style.configure(
+            "Accent.TButton",
+            background=ACCENT,
+            foreground="#FFFFFF",
+            bordercolor=ACCENT,
+            lightcolor=ACCENT,
+            darkcolor=ACCENT,
+            padding=(14, 7),
+            font=(FONT, 9, "bold"),
+            relief="flat",
+        )
+        style.map(
+            "Accent.TButton",
+            background=[("active", ACCENT_DARK), ("disabled", "#A9C1F5")],
+            bordercolor=[("active", ACCENT_DARK)],
+        )
+        style.configure(
+            "Ghost.TButton",
+            background=BG,
+            foreground=ACCENT,
+            bordercolor=BG,
+            padding=(10, 5),
+            font=(FONT, 9),
+            relief="flat",
+        )
+        style.map("Ghost.TButton", background=[("active", ACCENT_SOFT)])
+
+        # Notebook：去掉默认 3D 凸起，选中页与卡片同色
+        style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 6, 0, 0))
+        style.configure(
+            "TNotebook.Tab",
+            background=BG,
+            foreground=INK_DIM,
+            padding=(20, 9),
+            font=(FONT, 9),
+            borderwidth=0,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", CARD)],
+            foreground=[("selected", INK)],
+        )
+
+        style.configure("Muted.TLabel", background=CARD, foreground=INK_DIM, font=(FONT, 9))
+        style.configure("BG.Muted.TLabel", background=BG, foreground=INK_DIM, font=(FONT, 9))
+        style.configure("TCheckbutton", background=CARD, foreground=INK_MID, font=(FONT, 9))
+        style.configure("BG.TCheckbutton", background=BG, foreground=INK_MID, font=(FONT, 9))
+        style.configure("TProgressbar", background=ACCENT, troughcolor=BORDER_SOFT, borderwidth=0)
+        style.configure(
+            "Treeview",
+            background=CARD,
+            fieldbackground=CARD,
+            foreground=INK_MID,
+            rowheight=26,
+            borderwidth=0,
+            font=(FONT, 9),
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#F8FAFC",
+            foreground=INK_MID,
+            font=(FONT, 9, "bold"),
+            borderwidth=0,
+            relief="flat",
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", ACCENT_SOFT)],
+            foreground=[("selected", INK)],
+        )
 
     def _build(self) -> None:
-        outer = ttk.Frame(self.root, padding=18)
-        outer.pack(fill="both", expand=True)
-        header = ttk.Frame(outer)
-        header.pack(fill="x", pady=(0, 14))
-        ttk.Label(header, text="ZeroInfer", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            header,
-            text="把高把握的重复分类交给本地规则；不确定的样本保留给老师模型。",
-            style="Sub.TLabel",
-        ).pack(anchor="w", pady=(3, 0))
-        steps = ttk.Frame(header)
-        steps.pack(fill="x", pady=(12, 0))
-        self.step_labels = []
-        for step in ("1  导入并确认数据", "2  检查并训练规则", "3  评估并导出"):
-            label = ttk.Label(steps, text=step, style="Sub.TLabel")
-            label.pack(side="left", padx=(0, 28))
-            self.step_labels.append(label)
+        shell = tk.Frame(self.root, bg=BG)
+        shell.pack(fill="both", expand=True)
 
-        self.tabs = ttk.Notebook(outer)
+        # ── 顶栏：品牌 + 对话入口 ──────────────────────────────
+        header = tk.Frame(shell, bg=BG)
+        header.pack(fill="x", padx=24, pady=(16, 0))
+        brand = tk.Frame(header, bg=BG)
+        brand.pack(side="left", anchor="w")
+        tk.Label(brand, text="ZeroInfer", bg=BG, fg=INK, font=(FONT, 20, "bold")).pack(anchor="w")
+        tk.Label(
+            brand,
+            text="把高把握的重复分类交给本地规则，不确定的样本留给老师模型",
+            bg=BG,
+            fg=INK_DIM,
+            font=(FONT, 9),
+        ).pack(anchor="w", pady=(2, 0))
+        ttk.Button(
+            header, text="对话助手", style="Ghost.TButton", command=self._open_chat_window
+        ).pack(side="right", anchor="n", pady=(4, 0))
+
+        # ── 步骤条：严格对应三个 tab ───────────────────────────
+        steps = tk.Frame(shell, bg=BG)
+        steps.pack(fill="x", padx=24, pady=(12, 8))
+        self.step_labels = []
+        for i, text in enumerate(("导入并确认数据", "检查并训练规则", "评估并导出")):
+            if i:
+                tk.Label(steps, text="───", bg=BG, fg=BORDER, font=(FONT, 9)).pack(
+                    side="left", padx=8
+                )
+            lb = tk.Label(steps, text=f"{i + 1}  {text}", bg=BG, fg=INK_DIM, font=(FONT, 9))
+            lb.pack(side="left")
+            self.step_labels.append(lb)
+
+        # ── 内容区 ────────────────────────────────────────────
+        body = tk.Frame(shell, bg=BG)
+        self.tabs = ttk.Notebook(body)
         self.tabs.pack(fill="both", expand=True)
-        self.data_tab = ttk.Frame(self.tabs, padding=14)
-        self.train_tab = ttk.Frame(self.tabs, padding=14)
-        self.eval_tab = ttk.Frame(self.tabs, padding=14)
-        self.chat_tab = ttk.Frame(self.tabs, padding=14)
-        self.tabs.add(self.data_tab, text="数据与标注")
-        self.tabs.add(self.train_tab, text="检查与训练")
-        self.tabs.add(self.eval_tab, text="评估与规则")
-        self.tabs.add(self.chat_tab, text="对话控制")
+        self.data_tab = ttk.Frame(self.tabs)
+        self.train_tab = ttk.Frame(self.tabs)
+        self.eval_tab = ttk.Frame(self.tabs)
+        self.tabs.add(self.data_tab, text="①  数据与标注")
+        self.tabs.add(self.train_tab, text="②  检查与训练")
+        self.tabs.add(self.eval_tab, text="③  评估与规则")
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
         self._build_data_tab()
         self._build_train_tab()
         self._build_eval_tab()
-        self._build_chat_tab()
         self._update_step_indicator(0)
 
-        log_card = ttk.LabelFrame(outer, text="运行日志", style="Card.TLabelframe", padding=10)
-        log_card.pack(fill="both", expand=False, pady=(12, 0))
-        self.log = tk.Text(log_card, height=5, wrap="word", font=("Consolas", 9), bg="#111827", fg="#e5e7eb", insertbackground="white", relief="flat")
-        log_scroll = ttk.Scrollbar(log_card, orient="vertical", command=self.log.yview)
+        # 快捷键：F1/F2/F3 直接切换三个步骤，F4 打开对话助手
+        self.root.bind("<F1>", lambda _e: self.tabs.select(0))
+        self.root.bind("<F2>", lambda _e: self.tabs.select(1))
+        self.root.bind("<F3>", lambda _e: self.tabs.select(2))
+        self.root.bind("<F4>", lambda _e: self._open_chat_window())
+
+        # 演示/截图用：ZEROINFER_GUI_TAB=0/1/2 指定初始步骤，ZEROINFER_GUI_CHAT=1 自动开对话窗
+        initial = os.environ.get("ZEROINFER_GUI_TAB", "").strip()
+        if initial.isdigit():
+            last = self.tabs.index("end") - 1
+            self.tabs.select(min(int(initial), max(0, last)))
+        if os.environ.get("ZEROINFER_GUI_CHAT", "").strip() in ("1", "true", "yes"):
+            self.root.after(400, self._open_chat_window)
+
+        preset = os.environ.get("ZEROINFER_GUI_DATA", "").strip()
+        if preset:
+            self.root.after(300, lambda: self._apply_preset_data(preset))
+        if os.environ.get("ZEROINFER_GUI_PIPELINE", "").strip() in ("1", "true", "yes"):
+            self.root.after(1200, self._run_pipeline)
+        # 演示/自动验证用：启动后直接点「一键处理并导出」
+        if os.environ.get("ZEROINFER_GUI_EXPORT", "").strip() in ("1", "true", "yes"):
+            self.root.after(1500, self._run_export)
+
+        # ── 运行日志（可折叠，默认展开但只占 5 行）─────────────
+        log_bar = tk.Frame(shell, bg=BG)
+        log_bar.pack(side="bottom", fill="x", padx=24, pady=(10, 0))
+        self.log_visible = False
+        self.log_toggle = tk.Label(
+            log_bar, text="▸  运行日志", bg=BG, fg=INK_DIM, font=(FONT, 9), cursor="hand2"
+        )
+        self.log_toggle.pack(side="left")
+        self.log_toggle.bind("<Button-1>", lambda _e: self._toggle_log())
+
+        self.log_wrap = tk.Frame(shell, bg=LOG_BG)
+        self.log = tk.Text(
+            self.log_wrap,
+            height=5,
+            wrap="word",
+            font=(MONO, 9),
+            bg=LOG_BG,
+            fg="#CBD5E1",
+            insertbackground="#FFFFFF",
+            relief="flat",
+            padx=12,
+            pady=8,
+            borderwidth=0,
+        )
+        log_scroll = ttk.Scrollbar(self.log_wrap, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=log_scroll.set)
         self.log.pack(side="left", fill="both", expand=True)
         log_scroll.pack(side="right", fill="y")
-        footer = ttk.Frame(outer)
-        footer.pack(fill="x", pady=(8, 0))
-        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=180)
+        self.log_wrap.pack_forget()
+
+        # ── 状态栏 ────────────────────────────────────────────
+        footer = tk.Frame(shell, bg=BG)
+        footer.pack(side="bottom", fill="x", padx=24, pady=(8, 16))
+        # body 最后 pack：只吃剩下的空间，绝不会把状态栏挤出窗口
+        body.pack(fill="both", expand=True, padx=24)
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=150)
         self.progress.pack(side="left")
-        self.status = ttk.Label(footer, text="就绪")
+        self.status = tk.Label(footer, text="就绪", bg=BG, fg=INK_DIM, font=(FONT, 9))
         self.status.pack(side="left", padx=10)
-        self.stop_button = ttk.Button(footer, text="停止任务", command=self._stop, state="disabled")
+        self.stop_button = ttk.Button(
+            footer, text="停止任务", command=self._stop, state="disabled"
+        )
         self.stop_button.pack(side="right")
 
+    def _toggle_log(self) -> None:
+        self.log_visible = not self.log_visible
+        if self.log_visible:
+            self.log_wrap.pack(side="bottom", fill="x", padx=24, pady=(6, 0))
+            self.log_toggle.configure(text="▾  运行日志")
+        else:
+            self.log_wrap.pack_forget()
+            self.log_toggle.configure(text="▸  运行日志")
+
+    def _scroll_area(self, parent):
+        """可滚动内容容器：卡片总高度超过可视区时不会丢失底部内容。"""
+        holder = tk.Frame(parent, bg=BG)
+        holder.pack(fill="both", expand=True)
+
+        canvas = tk.Canvas(holder, bg=BG, highlightthickness=0, borderwidth=0)
+        bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=bar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+
+        def _sync(_e=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            box = canvas.bbox("all")
+            need = bool(box) and (box[3] - box[1]) > canvas.winfo_height() + 1
+            if need and not bar.winfo_ismapped():
+                bar.pack(side="right", fill="y")
+            elif not need and bar.winfo_ismapped():
+                bar.pack_forget()
+
+        inner.bind("<Configure>", _sync)
+        canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(window, width=e.width), _sync()))
+
+        def _wheel(event):
+            # 文本区与表格自己处理滚轮，避免抢走
+            if event.widget.winfo_class() in ("Text", "Treeview", "Listbox"):
+                return
+            canvas.yview_scroll(int(-event.delta / 120), "units")
+
+        canvas.bind_all("<MouseWheel>", _wheel)
+        return inner
+
+    def _card(self, parent, title: str, hint: str = ""):
+        """白底描边卡片，替代默认 LabelFrame 的 3D 边框。"""
+        box = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill="x", pady=(0, 9))
+        head = tk.Frame(box, bg=CARD)
+        head.pack(fill="x", padx=16, pady=(11, 0))
+        tk.Label(head, text=title, bg=CARD, fg=INK, font=(FONT, 10, "bold")).pack(side="left")
+        if hint:
+            tk.Label(head, text=hint, bg=CARD, fg=INK_DIM, font=(FONT, 9)).pack(
+                side="left", padx=(10, 0)
+            )
+        body = tk.Frame(box, bg=CARD)
+        body.pack(fill="x", padx=16, pady=(8, 12))
+        return body
+
     def _row(self, parent, row: int, label: str, variable: tk.StringVar, browse=None, width=56):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=5)
+        tk.Label(parent, text=label, bg=CARD, fg=INK_MID, font=(FONT, 9)).grid(
+            row=row, column=0, sticky="w", padx=(0, 12), pady=6
+        )
         entry = ttk.Entry(parent, textvariable=variable, width=width)
-        entry.grid(row=row, column=1, sticky="ew", pady=5)
+        entry.grid(row=row, column=1, sticky="ew", pady=6)
         if browse:
-            ttk.Button(parent, text="浏览…", command=browse).grid(row=row, column=2, padx=(8, 0), pady=5)
+            ttk.Button(parent, text="浏览", command=browse).grid(
+                row=row, column=2, padx=(10, 0), pady=6
+            )
         parent.columnconfigure(1, weight=1)
         return entry
 
     def _build_data_tab(self) -> None:
-        file_box = ttk.LabelFrame(self.data_tab, text="1. 选择数据", style="Card.TLabelframe", padding=12)
-        file_box.pack(fill="x", pady=(0, 10))
-        self._row(file_box, 0, "CSV / JSONL", self.data_path, self._browse_data)
-        fields = ttk.Frame(file_box)
-        fields.grid(row=1, column=0, columnspan=3, sticky="ew")
-        ttk.Label(fields, text="文本字段").pack(side="left")
-        self.text_box = ttk.Combobox(fields, textvariable=self.text_field, width=18)
-        self.text_box.pack(side="left", padx=(6, 18))
-        ttk.Label(fields, text="标签字段").pack(side="left")
-        self.label_box = ttk.Combobox(fields, textvariable=self.label_field, width=18)
-        self.label_box.pack(side="left", padx=6)
-        ttk.Button(fields, text="预览数据", command=self._refresh_preview).pack(side="left", padx=10)
+        # 预览与「下一步」固定在底部：滚动的只是上方的配置卡片
+        fixed = tk.Frame(self.data_tab, bg=BG)
+        fixed.pack(side="bottom", fill="x", pady=(8, 0))
 
-        advanced = ttk.Frame(self.data_tab)
-        advanced.pack(fill="x", pady=(0, 8))
-        self.advanced_button = ttk.Button(advanced, text="高级设置（模型地址 / API Key）", command=self._toggle_advanced)
-        self.advanced_button.pack(anchor="w")
-        self.model_box = ttk.LabelFrame(self.data_tab, text="高级设置", style="Card.TLabelframe", padding=12)
+        wrap = self._scroll_area(self.data_tab)
+
+        # ① 选择数据
+        body = self._card(wrap, "① 选择数据", "支持 CSV 与 JSONL")
+        self._row(body, 0, "数据文件", self.data_path, self._browse_data)
+        fields = tk.Frame(body, bg=CARD)
+        fields.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        tk.Label(fields, text="文本字段", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        self.text_box = ttk.Combobox(fields, textvariable=self.text_field, width=16)
+        self.text_box.pack(side="left", padx=(8, 20))
+        tk.Label(fields, text="标签字段", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        self.label_box = ttk.Combobox(fields, textvariable=self.label_field, width=16)
+        self.label_box.pack(side="left", padx=8)
+        ttk.Button(fields, text="预览数据", command=self._refresh_preview).pack(side="left", padx=12)
+
+        # 一键处理需要的两个东西：质量要求 + 结果落哪
+        opts = tk.Frame(body, bg=CARD)
+        opts.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        tk.Label(opts, text="质量要求", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        ttk.Combobox(
+            opts,
+            textvariable=self.requirement,
+            width=14,
+            state="readonly",
+            values=("准确率优先 accurate", "均衡 balanced", "覆盖优先 coverage"),
+        ).pack(side="left", padx=(8, 18))
+        tk.Checkbutton(
+            opts,
+            text="判不了的调模型兜底",
+            variable=self.export_fallback,
+            bg=CARD,
+            fg=INK_MID,
+            activebackground=CARD,
+            activeforeground=INK,
+            selectcolor=CARD,
+            font=(FONT, 9),
+            borderwidth=0,
+            highlightthickness=0,
+        ).pack(side="left")
+        self._row(body, 3, "结果文件", self.result_path, self._browse_result_out)
+
+        # 老师模型配置收进 ① 卡片：默认不用改，展开才显示
+        self.advanced_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            body,
+            text="自定义模型地址与 API Key（默认连本机 Ollama）",
+            variable=self.advanced_var,
+            command=self._toggle_advanced,
+            bg=CARD,
+            fg=INK_MID,
+            activebackground=CARD,
+            activeforeground=INK,
+            selectcolor=CARD,
+            font=(FONT, 9),
+            anchor="w",
+            borderwidth=0,
+            highlightthickness=0,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        self.model_box = tk.Frame(body, bg=CARD)
+        self.model_box.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
         self._row(self.model_box, 0, "模型名称", self.teacher, width=30)
-        self._row(self.model_box, 1, "OpenAI 兼容地址", self.base_url, width=56)
-        ttk.Label(self.model_box, text="API Key").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=5)
-        ttk.Entry(self.model_box, textvariable=self.api_key, show="•", width=56).grid(row=2, column=1, sticky="ew", pady=5)
+        self._row(self.model_box, 1, "兼容地址", self.base_url, width=56)
+        tk.Label(self.model_box, text="API Key", bg=CARD, fg=INK_MID, font=(FONT, 9)).grid(
+            row=2, column=0, sticky="w", padx=(0, 12), pady=6
+        )
+        ttk.Entry(self.model_box, textvariable=self.api_key, show="•", width=56).grid(
+            row=2, column=1, sticky="ew", pady=6
+        )
         self.model_box.columnconfigure(1, weight=1)
+        self.model_box.grid_remove()
 
-        label_box = ttk.LabelFrame(self.data_tab, text="3. 无标签数据：先预标注，再人工复核", style="Card.TLabelframe", padding=12)
-        label_box.pack(fill="x", pady=(0, 10))
-        self._row(label_box, 0, "允许的类别（逗号分隔）", self.labels, width=56)
-        actions = ttk.Frame(label_box)
-        actions.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        # ② 预标注与人工复核（原编号 3 与 1 之间缺 2）
+        body = self._card(wrap, "② 无标签数据", "先预标注，再逐条复核")
+        tk.Label(
+            body, text="允许的类别（逗号分隔）", bg=CARD, fg=INK_MID, font=(FONT, 9)
+        ).grid(row=0, column=0, sticky="w", padx=(0, 12), pady=6)
+        ttk.Entry(body, textvariable=self.labels, width=56).grid(row=0, column=1, sticky="ew", pady=6)
+        body.columnconfigure(1, weight=1)
+
+        actions = tk.Frame(body, bg=CARD)
+        actions.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Button(actions, text="生成预标注草稿", style="Accent.TButton", command=self._annotate).pack(side="left")
         ttk.Button(actions, text="打开人工复核", command=self._review).pack(side="left", padx=8)
-        ttk.Label(actions, text="未逐条确认的标签不能用于训练。", style="Sub.TLabel").pack(side="left", padx=10)
+        tk.Label(
+            actions, text="未逐条确认的标签不能用于训练", bg=CARD, fg=INK_DIM, font=(FONT, 9)
+        ).pack(side="left", padx=12)
 
-        preview_box = ttk.LabelFrame(self.data_tab, text="数据预览（最多显示 100 行）", style="Card.TLabelframe", padding=8)
-        preview_box.pack(fill="both", expand=True)
-        self.preview = ttk.Treeview(preview_box, columns=("id", "text", "label", "review"), show="headings", height=8)
-        for key, title, width in (("id", "ID", 80), ("text", "文本", 570), ("label", "标签", 120), ("review", "复核", 90)):
-            self.preview.heading(key, text=title)
-            self.preview.column(key, width=width, stretch=(key == "text"))
-        scroll = ttk.Scrollbar(preview_box, orient="vertical", command=self.preview.yview)
+        # ③ 模型与凭据（折叠，不再用大灰按钮横在卡片之间）
+        # ④ 数据预览
+        preview_box = tk.Frame(fixed, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        preview_box.pack(fill="x")
+        head = tk.Frame(preview_box, bg=CARD)
+        head.pack(fill="x", padx=16, pady=(13, 8))
+        tk.Label(head, text="③ 数据预览", bg=CARD, fg=INK, font=(FONT, 10, "bold")).pack(side="left")
+        tk.Label(head, text="最多显示 100 行", bg=CARD, fg=INK_DIM, font=(FONT, 9)).pack(
+            side="left", padx=(10, 0)
+        )
+
+        table = tk.Frame(preview_box, bg=CARD)
+        table.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self.preview = ttk.Treeview(
+            table, columns=("id", "text", "label", "review"), show="headings", height=3
+        )
+        for key, title, width, stretch in (
+            ("id", "ID", 70, False),
+            ("text", "文本", 640, True),
+            ("label", "标签", 120, False),
+            ("review", "复核状态", 110, False),
+        ):
+            self.preview.heading(key, text=title, anchor="w")
+            self.preview.column(key, width=width, minwidth=60, stretch=stretch, anchor="w")
+        scroll = ttk.Scrollbar(table, orient="vertical", command=self.preview.yview)
         self.preview.configure(yscrollcommand=scroll.set)
         self.preview.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        ttk.Button(self.data_tab, text="下一步：检查与训练 →", style="Accent.TButton", command=lambda: self._go_to(self.train_tab)).pack(anchor="e", pady=(10, 0))
+
+        # pack 之后再钉一次列宽：Treeview 会按容器宽度重算，先设容易被覆盖
+        self.preview.column("id", width=56, minwidth=44, stretch=False)
+        self.preview.column("text", width=620, minwidth=200, stretch=True)
+        self.preview.column("label", width=90, minwidth=60, stretch=False)
+        self.preview.column("review", width=90, minwidth=60, stretch=False)
+
+        bar = tk.Frame(fixed, bg=BG)
+        bar.pack(fill="x")
+        ttk.Button(
+            bar, text="下一步：检查与训练",
+            command=lambda: self._go_to(self.train_tab),
+        ).pack(side="right")
+        ttk.Button(
+            bar, text="一键处理并导出结果", style="Accent.TButton",
+            command=self._run_export,
+        ).pack(side="right", padx=(0, 8))
+        ttk.Button(
+            bar, text="看中间过程",
+            command=self._run_pipeline,
+        ).pack(side="right", padx=(0, 8))
+        tk.Label(
+            bar, text="数据带标签时，一步出结果文件", bg=BG, fg=INK_DIM, font=(FONT, 9),
+        ).pack(side="right", padx=(0, 14))
 
     def _build_train_tab(self) -> None:
-        check_box = ttk.LabelFrame(self.train_tab, text="任务检查", style="Card.TLabelframe", padding=14)
-        check_box.pack(fill="x", pady=(0, 12))
-        ttk.Label(check_box, text="在带标签样本上检查老师准确率、稳定性和词级基线。未复核预标注会被拒绝。", style="Sub.TLabel", wraplength=850).pack(anchor="w", pady=(0, 8))
-        check_opts = ttk.Frame(check_box)
-        check_opts.pack(fill="x")
-        ttk.Label(check_opts, text="随机样本数").pack(side="left")
-        ttk.Entry(check_opts, textvariable=self.sample_count, width=8).pack(side="left", padx=8)
-        ttk.Button(check_opts, text="运行可行性检查", style="Accent.TButton", command=self._check).pack(side="left", padx=8)
+        fixed = tk.Frame(self.train_tab, bg=BG)
+        fixed.pack(side="bottom", fill="x", pady=(8, 0))
+        nav = tk.Frame(fixed, bg=BG)
+        nav.pack(fill="x")
+        ttk.Button(
+            nav, text="下一步：评估规则", style="Accent.TButton",
+            command=lambda: self._go_to(self.eval_tab),
+        ).pack(side="right")
 
-        fit_box = ttk.LabelFrame(self.train_tab, text="规则训练", style="Card.TLabelframe", padding=14)
-        fit_box.pack(fill="x", pady=(0, 12))
-        ttk.Label(fit_box, text="训练会从所选数据内部分出 mining / calibration / holdout。请另选独立测试集做最终验收。", style="Sub.TLabel", wraplength=850).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
-        self._row(fit_box, 1, "规则输出文件", self.output_path, self._browse_rules_out)
-        fit_opts = ttk.Frame(fit_box)
-        fit_opts.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(5, 0))
-        ttk.Label(fit_opts, text="目标覆盖率").pack(side="left")
-        ttk.Entry(fit_opts, textvariable=self.target_coverage, width=8).pack(side="left", padx=6)
-        ttk.Label(fit_opts, text="最低直出准确率").pack(side="left", padx=(12, 0))
-        ttk.Entry(fit_opts, textvariable=self.min_precision, width=8).pack(side="left", padx=6)
+        wrap = self._scroll_area(self.train_tab)
+
+        body = self._card(wrap, "① 可行性检查", "先确认这个任务值得固化")
+        tk.Label(
+            body,
+            text="在带标签样本上检查老师准确率、判断稳定性与词级基线。未复核的预标注会被拒绝。",
+            bg=CARD, fg=INK_DIM, font=(FONT, 9), wraplength=900, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        opts = tk.Frame(body, bg=CARD)
+        opts.pack(fill="x")
+        tk.Label(opts, text="随机样本数", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        ttk.Entry(opts, textvariable=self.sample_count, width=8).pack(side="left", padx=8)
+        ttk.Button(opts, text="运行可行性检查", style="Accent.TButton", command=self._check).pack(side="left", padx=8)
+
+        body = self._card(wrap, "② 规则训练", "产出零依赖的 rules.py")
+        tk.Label(
+            body,
+            text="训练会在所选数据内部分出 mining / calibration / holdout，请另选独立测试集做最终验收。",
+            bg=CARD, fg=INK_DIM, font=(FONT, 9), wraplength=900, justify="left",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        self._row(body, 1, "规则输出文件", self.output_path, self._browse_rules_out)
+
+        # 默认参数就是推荐值：参数收进折叠区，不打扰主流程
+        self.fit_adv_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            body, text="调整训练参数（默认值已是最优）", variable=self.fit_adv_var,
+            command=self._toggle_fit_adv, bg=CARD, fg=INK_MID,
+            activebackground=CARD, activeforeground=INK, selectcolor=CARD,
+            font=(FONT, 9), borderwidth=0, highlightthickness=0,
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        self.fit_adv = tk.Frame(body, bg=CARD)
+        self.fit_adv.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        tk.Label(self.fit_adv, text="目标覆盖率", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        ttk.Entry(self.fit_adv, textvariable=self.target_coverage, width=8).pack(side="left", padx=6)
+        tk.Label(self.fit_adv, text="最低直出准确率", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(
+            side="left", padx=(16, 0)
+        )
+        ttk.Entry(self.fit_adv, textvariable=self.min_precision, width=8).pack(side="left", padx=6)
         self.llm_rules = tk.BooleanVar(value=False)
-        ttk.Checkbutton(fit_opts, text="启用 Path C（老师生成边界规则；会增加训练时间）", variable=self.llm_rules).pack(side="left", padx=12)
-        ttk.Button(fit_opts, text="开始训练", style="Accent.TButton", command=self._fit).pack(side="right")
+        tk.Checkbutton(
+            self.fit_adv, text="启用 Path C（老师补充边界规则，训练更慢）", variable=self.llm_rules,
+            bg=CARD, fg=INK_MID, activebackground=CARD, activeforeground=INK,
+            selectcolor=CARD, font=(FONT, 9), borderwidth=0, highlightthickness=0,
+        ).pack(side="left", padx=14)
+        self.fit_adv.grid_remove()
 
-        tip = ttk.LabelFrame(self.train_tab, text="运行说明", style="Card.TLabelframe", padding=14)
-        tip.pack(fill="x")
-        ttk.Label(tip, text="规则文件只处理高置信样本。没有规则命中或置信度不足时，运行时可回退到老师模型；盲测集不要用于调阈值。", style="Sub.TLabel", wraplength=850).pack(anchor="w")
-        ttk.Button(self.train_tab, text="下一步：评估规则 →", style="Accent.TButton", command=lambda: self._go_to(self.eval_tab)).pack(anchor="e", pady=(12, 0))
+        action = tk.Frame(body, bg=CARD)
+        action.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(action, text="开始训练", style="Accent.TButton", command=self._fit).pack(side="right")
+
+        body = self._card(wrap, "③ 运行时行为")
+        tk.Label(
+            body,
+            text="规则文件只处理高置信样本；没有规则命中或置信度不足时，运行时可回退给老师模型。"
+                 "盲测集不要用来调阈值。",
+            bg=CARD, fg=INK_DIM, font=(FONT, 9), wraplength=900, justify="left",
+        ).pack(anchor="w")
+
+
 
     def _build_eval_tab(self) -> None:
-        rules_box = ttk.LabelFrame(self.eval_tab, text="规则文件", style="Card.TLabelframe", padding=12)
-        rules_box.pack(fill="x", pady=(0, 10))
-        self._row(rules_box, 0, "rules.py", self.rules_path, self._browse_rules)
-        test_box = ttk.LabelFrame(self.eval_tab, text="独立测试集", style="Card.TLabelframe", padding=12)
-        test_box.pack(fill="x", pady=(0, 10))
-        self._row(test_box, 0, "CSV / JSONL", self.test_path, self._browse_test)
-        fields = ttk.Frame(test_box)
-        fields.grid(row=1, column=0, columnspan=3, sticky="ew")
-        ttk.Label(fields, text="文本字段").pack(side="left")
-        self.test_text_box = ttk.Combobox(fields, textvariable=self.test_text_field, width=18)
-        self.test_text_box.pack(side="left", padx=(6, 18))
-        ttk.Label(fields, text="标签字段").pack(side="left")
-        self.test_label_box = ttk.Combobox(fields, textvariable=self.test_label_field, width=18)
-        self.test_label_box.pack(side="left", padx=6)
-        ttk.Button(fields, text="评估规则 + Qwen", style="Accent.TButton", command=self._eval).pack(side="left", padx=12)
+        wrap = self._scroll_area(self.eval_tab)
+
+        body = self._card(wrap, "① 规则文件")
+        self._row(body, 0, "rules.py", self.rules_path, self._browse_rules)
+
+        body = self._card(wrap, "② 独立测试集", "验收数字只认独立测试集")
+        self._row(body, 0, "数据文件", self.test_path, self._browse_test)
+        fields = tk.Frame(body, bg=CARD)
+        fields.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        tk.Label(fields, text="文本字段", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        self.test_text_box = ttk.Combobox(fields, textvariable=self.test_text_field, width=16)
+        self.test_text_box.pack(side="left", padx=(8, 20))
+        tk.Label(fields, text="标签字段", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        self.test_label_box = ttk.Combobox(fields, textvariable=self.test_label_field, width=16)
+        self.test_label_box.pack(side="left", padx=8)
+        ttk.Button(fields, text="评估规则 + 老师", style="Accent.TButton", command=self._eval).pack(
+            side="left", padx=12
+        )
         ttk.Button(fields, text="只评估规则", command=self._eval_rules_only).pack(side="left")
 
-        inspect_box = ttk.LabelFrame(self.eval_tab, text="规则审查与单条预测", style="Card.TLabelframe", padding=12)
-        inspect_box.pack(fill="x", pady=(0, 10))
-        inspect_actions = ttk.Frame(inspect_box)
-        inspect_actions.pack(fill="x")
-        ttk.Button(inspect_actions, text="列出最弱规则", command=self._inspect).pack(side="left")
-        ttk.Button(inspect_actions, text="导出规则包…", command=self._export).pack(side="left", padx=8)
-        ttk.Label(inspect_box, text="输入文本").pack(anchor="w", pady=(10, 4))
-        pred_row = ttk.Frame(inspect_box)
-        pred_row.pack(fill="x")
-        ttk.Entry(pred_row, textvariable=self.prediction_text).pack(side="left", fill="x", expand=True)
-        ttk.Button(pred_row, text="试跑", command=self._predict).pack(side="left", padx=(8, 0))
-        ttk.Label(self.eval_tab, text="完成评估后，可审查弱规则、单条试跑或导出规则包。", style="Sub.TLabel").pack(anchor="w", pady=(8, 0))
+        body = self._card(wrap, "③ 审查与试跑")
+        row1 = tk.Frame(body, bg=CARD)
+        row1.pack(fill="x")
+        ttk.Button(row1, text="列出最弱规则", command=self._inspect).pack(side="left")
+        ttk.Button(row1, text="导出规则包", command=self._export).pack(side="left", padx=8)
 
-    def _build_chat_tab(self) -> None:
-        intro = ttk.LabelFrame(self.chat_tab, text="用自然语言操作 ZeroInfer", style="Card.TLabelframe", padding=14)
-        intro.pack(fill="x", pady=(0, 10))
-        ttk.Label(
-            intro,
-            text="例如：导入 train.jsonl 并检查；训练规则并保存到 rules.py；用 rules.py 评估 test.jsonl。\n模型只负责把指令转换成受控动作，实际执行仍由 ZeroInfer CLI 完成。",
-            style="Sub.TLabel", wraplength=900,
-        ).pack(anchor="w")
-        opts = ttk.Frame(intro)
-        opts.pack(fill="x", pady=(10, 0))
-        ttk.Label(opts, text="模型").pack(side="left")
-        ttk.Entry(opts, textvariable=self.teacher, width=22).pack(side="left", padx=6)
-        ttk.Label(opts, text="地址").pack(side="left", padx=(12, 0))
-        ttk.Entry(opts, textvariable=self.base_url, width=36).pack(side="left", padx=6)
-        ttk.Checkbutton(opts, text="跳过人工复核（直接接受老师标签）", variable=self.auto_review).pack(side="left", padx=12)
-        ttk.Label(opts, text="默认关闭，建议仅用于实验。", style="Sub.TLabel").pack(side="left")
+        tk.Label(body, text="输入一段文本试跑", bg=CARD, fg=INK_MID, font=(FONT, 9)).pack(
+            anchor="w", pady=(12, 4)
+        )
+        pred = tk.Frame(body, bg=CARD)
+        pred.pack(fill="x")
+        ttk.Entry(pred, textvariable=self.prediction_text).pack(side="left", fill="x", expand=True)
+        ttk.Button(pred, text="试跑", command=self._predict).pack(side="left", padx=(8, 0))
 
-        chat_box = ttk.LabelFrame(self.chat_tab, text="对话", style="Card.TLabelframe", padding=8)
-        chat_box.pack(fill="both", expand=True)
-        self.chat_log = tk.Text(chat_box, height=18, wrap="word", font=("Segoe UI", 10), bg="#ffffff", fg="#1f2937", relief="flat", state="disabled")
-        chat_scroll = ttk.Scrollbar(chat_box, orient="vertical", command=self.chat_log.yview)
-        self.chat_log.configure(yscrollcommand=chat_scroll.set)
+        tk.Label(
+            wrap, text="完成评估后，可审查弱规则、单条试跑或导出规则包。",
+            bg=BG, fg=INK_DIM, font=(FONT, 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+    def _open_chat_window(self) -> None:
+        """对话助手：独立窗口，不占用主流程的三个步骤。"""
+        win = getattr(self, "chat_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_force()
+            return
+
+        self.chat_win = tk.Toplevel(self.root)
+        self.chat_win.title("对话助手")
+        self.chat_win.geometry("880x760")
+        self.chat_win.configure(bg=BG)
+        self.chat_win.transient(self.root)
+
+        head = tk.Frame(self.chat_win, bg=BG)
+        head.pack(fill="x", padx=20, pady=(18, 0))
+        tk.Label(head, text="对话助手", bg=BG, fg=INK, font=(FONT, 14, "bold")).pack(anchor="w")
+        tk.Label(
+            head,
+            text="用自然语言描述要做什么。模型只负责把指令转成受控动作，实际执行仍由 ZeroInfer CLI 完成。",
+            bg=BG, fg=INK_DIM, font=(FONT, 9),
+        ).pack(anchor="w", pady=(2, 0))
+
+        opts = tk.Frame(head, bg=BG)
+        opts.pack(fill="x", pady=(12, 0))
+        tk.Label(opts, text="模型", bg=BG, fg=INK_MID, font=(FONT, 9)).pack(side="left")
+        ttk.Entry(opts, textvariable=self.teacher, width=18).pack(side="left", padx=6)
+        tk.Label(opts, text="地址", bg=BG, fg=INK_MID, font=(FONT, 9)).pack(side="left", padx=(12, 0))
+        ttk.Entry(opts, textvariable=self.base_url, width=32).pack(side="left", padx=6)
+
+        auto = tk.Frame(head, bg=BG)
+        auto.pack(fill="x", pady=(8, 0))
+        ttk.Checkbutton(
+            auto,
+            text="跳过人工复核（直接接受老师标签）",
+            variable=self.auto_review,
+            style="BG.TCheckbutton",
+        ).pack(side="left")
+        tk.Label(auto, text="默认关闭，建议仅用于实验", bg=BG, fg=INK_DIM, font=(FONT, 9)).pack(
+            side="left", padx=10
+        )
+
+        box = tk.Frame(self.chat_win, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill="both", expand=True, padx=20, pady=(12, 0))
+        self.chat_log = tk.Text(
+            box,
+            wrap="word",
+            font=(FONT, 10),
+            bg=CARD,
+            fg=INK_MID,
+            relief="flat",
+            padx=14,
+            pady=12,
+            borderwidth=0,
+            state="disabled",
+        )
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.chat_log.yview)
+        self.chat_log.configure(yscrollcommand=scroll.set)
         self.chat_log.pack(side="left", fill="both", expand=True)
-        chat_scroll.pack(side="right", fill="y")
-        entry_row = ttk.Frame(self.chat_tab)
-        entry_row.pack(fill="x", pady=(10, 0))
-        ttk.Entry(entry_row, textvariable=self.chat_input).pack(side="left", fill="x", expand=True)
-        ttk.Button(entry_row, text="发送并执行", style="Accent.TButton", command=self._chat_send).pack(side="left", padx=(8, 0))
-        self._chat_write("ZeroInfer：告诉我你要做什么，我会调用当前工作台流程。")
+        scroll.pack(side="right", fill="y")
+
+        entry_row = tk.Frame(self.chat_win, bg=BG)
+        entry_row.pack(fill="x", padx=20, pady=(10, 18))
+        entry = ttk.Entry(entry_row, textvariable=self.chat_input)
+        entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(entry_row, text="发送并执行", style="Accent.TButton", command=self._chat_send).pack(
+            side="left", padx=(8, 0)
+        )
+        entry.bind("<Return>", lambda _e: self._chat_send())
+        entry.focus_set()
+
+        self._chat_write("ZeroInfer：告诉我你要做什么，例如「导入 train.jsonl 并检查」。")
 
     def _chat_write(self, text: str) -> None:
-        self.chat_log.configure(state="normal")
-        self.chat_log.insert("end", text + "\n\n")
-        self.chat_log.configure(state="disabled")
-        self.chat_log.see("end")
+        log = getattr(self, "chat_log", None)
+        if log is None or not log.winfo_exists():
+            return
+        log.configure(state="normal")
+        log.insert("end", text + "\n\n")
+        log.configure(state="disabled")
+        log.see("end")
 
     def _chat_send(self) -> None:
         prompt = self.chat_input.get().strip()
@@ -605,14 +1056,18 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
         except Exception as exc:
             self._chat_write(f"ZeroInfer：执行失败：{exc}")
 
-    def _toggle_advanced(self) -> None:
-        self.advanced_visible = not self.advanced_visible
-        if self.advanced_visible:
-            self.model_box.pack(fill="x", pady=(0, 10), before=self.advanced_button.master)
-            self.advanced_button.configure(text="收起高级设置")
+    def _toggle_fit_adv(self) -> None:
+        if self.fit_adv_var.get():
+            self.fit_adv.grid()
         else:
-            self.model_box.pack_forget()
-            self.advanced_button.configure(text="高级设置（模型地址 / API Key）")
+            self.fit_adv.grid_remove()
+
+    def _toggle_advanced(self) -> None:
+        # model_box 现在是 grid 布局（挂在 ① 卡片里），不是 pack
+        if self.advanced_var.get():
+            self.model_box.grid()
+        else:
+            self.model_box.grid_remove()
 
     def _go_to(self, tab) -> None:
         self.tabs.select(tab)
@@ -621,8 +1076,23 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
         self._update_step_indicator(self.tabs.index(self.tabs.select()))
 
     def _update_step_indicator(self, index: int) -> None:
+        """完成的步骤标绿、当前步标蓝、未到的置灰。"""
         for position, label in enumerate(getattr(self, "step_labels", [])):
-            label.configure(style="StepActive.TLabel" if position == index else "Sub.TLabel")
+            if position < index:
+                label.configure(fg=OK, font=(FONT, 9, "bold"))
+            elif position == index:
+                label.configure(fg=ACCENT, font=(FONT, 9, "bold"))
+            else:
+                label.configure(fg=INK_DIM, font=(FONT, 9))
+
+    def _apply_preset_data(self, path: str) -> None:
+        """由 ZEROINFER_GUI_DATA 指定：启动即载入数据并预填产物路径。"""
+        self.data_path.set(path)
+        self._load_fields(path, test=False)
+        self._refresh_preview()
+        if not self.output_path.get().strip():
+            src = Path(path)
+            self.output_path.set(str(src.with_name(f"rules_{src.stem}.py")))
 
     def _browse_data(self) -> None:
         path = filedialog.askopenfilename(title="选择数据", filetypes=(("CSV / JSONL", "*.csv *.jsonl"), ("所有文件", "*.*")))
@@ -752,6 +1222,151 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
         except Exception as exc:
             messagebox.showerror("无法训练", str(exc), parent=self.root)
 
+    def _browse_result_out(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="结果文件保存到",
+            defaultextension=".jsonl",
+            filetypes=[("JSONL", "*.jsonl"), ("所有文件", "*.*")],
+        )
+        if path:
+            self.result_path.set(path)
+
+    def _run_export(self) -> None:
+        """一键处理并导出：调 run，一条命令从数据直接出结果文件。
+
+        这是产品的主路径——用户不关心中间怎么挖规则、怎么定阈值，
+        只要「数据进、结果出」。想看过程用旁边的「看中间过程」。
+        """
+        data = self.data_path.get().strip()
+        if not data or not Path(data).exists():
+            messagebox.showwarning(
+                "缺少数据", "先在「① 选择数据」里挑一个 CSV 或 JSONL 文件。", parent=self.root
+            )
+            return
+
+        label_f = self.label_field.get().strip()
+        if not label_f or label_f == NO_LABEL:
+            messagebox.showwarning(
+                "这份数据没有标签",
+                "一键处理需要带标签的数据——它要先训练才能判定。\n\n"
+                "没有标签的话，先在「② 无标签数据」里生成预标注草稿并完成人工复核。",
+                parent=self.root,
+            )
+            return
+
+        out = self.result_path.get().strip()
+        if not out:
+            src = Path(data)
+            out = str(src.with_name(f"{src.stem}-result.jsonl"))
+            self.result_path.set(out)
+
+        # 下拉框显示「均衡 balanced」，取最后一段作为参数值
+        parts = self.requirement.get().strip().split()
+        req = parts[-1] if parts else "balanced"
+
+        args = [
+            "run",
+            data,
+            "--text-field",
+            self.text_field.get().strip() or "text",
+            "--label-field",
+            label_f,
+            "--out",
+            out,
+            "--requirement",
+            req,
+        ]
+
+        key = None
+        if self.export_fallback.get():
+            args += [
+                "--fallback",
+                "teacher",
+                "--teacher",
+                self.teacher.get().strip(),
+                "--base-url",
+                self.base_url.get().strip(),
+                "--concurrency",
+                "4",
+            ]
+            key = self.api_key.get().strip() or None
+
+        self._run_cli(args, "一键处理并导出", key)
+        self._append_log(f"结果会写到：{out}")
+
+    def _run_pipeline(self) -> None:
+        """一键跑完：可行性检查 -> 规则训练 -> 独立评估。
+
+        用户只需选好数据，剩下三步自动串起来；点「停止任务」会取消剩余步骤。
+        """
+        if self.busy:
+            messagebox.showinfo("任务运行中", "等当前任务结束或停止后再试。", parent=self.root)
+            return
+
+        data = self.data_path.get().strip()
+        if not data or not Path(data).exists():
+            messagebox.showwarning(
+                "缺少数据", "先在「① 选择数据」里挑一个 CSV 或 JSONL 文件。", parent=self.root
+            )
+            return
+
+        text_f = self.text_field.get().strip() or "text"
+        label_f = self.label_field.get().strip()
+        if not label_f or label_f == NO_LABEL:
+            messagebox.showwarning(
+                "这份数据没有标签",
+                "流水线需要已确认的标签。\n\n"
+                "请先在「② 无标签数据」里生成预标注草稿并完成人工复核，再回来点「一键跑完」。",
+                parent=self.root,
+            )
+            return
+
+        # 产物路径自动推导，省掉一次「浏览」
+        if not self.output_path.get().strip():
+            src = Path(data)
+            self.output_path.set(str(src.with_name(f"rules_{src.stem}.py")))
+        out = Path(self.output_path.get().strip())
+        split = out.parent / f"{out.stem}-split"
+
+        teacher = self.teacher.get().strip()
+        base = self.base_url.get().strip()
+        key = self.api_key.get().strip() or None
+        fit_extra = (
+            ["--teacher", teacher, "--base-url", base, "--concurrency", "4"]
+            if self.llm_rules.get()
+            else ["--no-llm-rules"]
+        )
+
+        self._queue = [
+            (
+                ["check", data, "--text-field", text_f, "--label-field", label_f,
+                 "--teacher", teacher, "--base-url", base, "--concurrency", "4",
+                 "--sample", self.sample_count.get().strip()],
+                "可行性检查",
+                key,
+            ),
+            (
+                ["fit", data, "--text-field", text_f, "--label-field", label_f,
+                 "--out", str(out), "--save-split", str(split),
+                 "--target-coverage", self.target_coverage.get().strip(),
+                 "--min-precision", self.min_precision.get().strip(), *fit_extra],
+                "规则训练",
+                None,
+            ),
+            (
+                ["eval", str(out), "--test", str(split / "test.jsonl"),
+                 "--text-field", text_f, "--label-field", label_f,
+                 "--teacher", teacher, "--base-url", base, "--concurrency", "4",
+                 "--confusion"],
+                "独立评估",
+                key,
+            ),
+        ]
+        self._pipeline_steps = [title for _, title, _ in self._queue]
+        self._append_log("\n—— 一键流水线开始：检查 -> 训练 -> 评估 ——")
+        args, title, k = self._queue.pop(0)
+        self._run_cli(args, title, k)
+
     def _eval(self, with_teacher: bool = True) -> None:
         try:
             rules = self.rules_path.get().strip()
@@ -811,8 +1426,10 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             self.output_path.set(path)
             self.rules_path.set(path)
 
-    def _run_cli(self, args: list[str], title: str, api_key: str | None = None) -> None:
-        if self.busy:
+    def _run_cli(
+        self, args: list[str], title: str, api_key: str | None = None, allow_busy: bool = False
+    ) -> None:
+        if self.busy and not allow_busy:
             messagebox.showinfo("任务运行中", "请等当前任务完成或停止后再开始新任务。", parent=self.root)
             return
         self.busy = True
@@ -857,6 +1474,24 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             self.active_process = None
             self.root.after(0, self._finish_job, title)
 
+    def _drain_queue(self) -> None:
+        """流水线：上一个任务结束就自动启动下一个。"""
+        if self._stopped_by_user:
+            self._queue.clear()
+            self._pipeline_steps = []
+            self._stopped_by_user = False
+            self.status.configure(text="已停止")
+            return
+        if not self._queue:
+            if self._pipeline_steps:
+                self.status.configure(text="流水线已跑完 · 结果见运行日志")
+                self._append_log("\n—— 流水线结束 ——")
+                self._pipeline_steps = []
+            return
+        args, title, key = self._queue.pop(0)
+        done = len(self._pipeline_steps) - len(self._queue)
+        self.status.configure(text=f"流水线 {done}/{len(self._pipeline_steps)}：{title}")
+        self._run_cli(args, title, key, allow_busy=True)
     def _finish_job(self, title: str) -> None:
         self.busy = False
         self.progress.stop()
@@ -884,8 +1519,12 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             self._refresh_preview()
             self._append_log("预标注草稿已载入。下一步打开人工复核；未确认的行不能训练。")
         self.pending_draft_path = None
+        self._drain_queue()
 
     def _stop(self) -> None:
+        self._stopped_by_user = True
+        self._queue.clear()
+        self._pipeline_steps = []
         process = self.active_process
         if process and process.poll() is None:
             process.terminate()

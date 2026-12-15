@@ -33,6 +33,10 @@ ENTROPY_GO = 0.30
 ENTROPY_WARN = 0.60
 
 BASELINE_GO = 0.85
+# 单词规则可达率门槛：低于 STOP 说明单关键词覆盖不了四成，规则化做不成；
+# 低于 GO 说明能覆盖一部分，但得靠长尾回退。
+RULE_REACH_STOP = 0.50
+RULE_REACH_GO = 0.70
 BASELINE_WARN = 0.70
 TEACHER_ACC_GO = 0.90
 TEACHER_ACC_WARN = 0.80
@@ -56,6 +60,8 @@ class Feasibility:
     stability_mode: str = "consistency"  # consistency / entropy
     teacher_accuracy: float | None = None
     baseline: float | None = None
+    rule_reach: float | None = None       # 单词规则可达率
+    rule_reach_by_label: dict[str, float] = field(default_factory=dict)
     verdict: str = "go"  # go / warn / stop
     reasons: list[str] = field(default_factory=list)
     est_cost: float = 0.0
@@ -107,6 +113,84 @@ def teacher_accuracy(teacher: Teacher, samples: list[Sample], labels: list[str])
     preds = teacher.label([s.text for s in labeled], labels)
     correct = sum(p == s.label for p, s in zip(preds, labeled))
     return correct / len(labeled)
+
+
+def rule_reachability(
+    samples: list[Sample],
+    labels: list[str],
+    min_precision: float = 0.95,
+    min_support: int = 20,
+) -> tuple[float, dict[str, float], float]:
+    """单词规则可达率：只用「含某个词」一个条件，最多能正确直出多少。
+
+    返回 (总覆盖率, {类别: 该类覆盖率}, 误判率)。
+
+    做法：
+      1. 统计每个词在各类别的支持度，取 precision 最高的类别作为该词的归属；
+      2. 只保留 precision >= min_precision 且 support >= min_support 的词——
+         这与运行时 δ 门槛的语义一致；
+      3. 一个样本若含某个「归属正确」的词，就算被正确直出；
+         若含合格词但归属错误，记为误判。
+
+    它给出的是**规则化上限的实用估计**：单词规则都做不到 95% 精度，
+    加上 AND / NOT 也很难挽救（多条件会同时压低覆盖）。
+    """
+    from .miners.tree import tokenize
+
+    docs = [set(tokenize(s.text)) for s in samples]
+    golds = [s.label for s in samples]
+    n = len(samples)
+
+    # 词 → {类别: 命中数}
+    per_word: dict[str, dict[str, int]] = {}
+    for ws, lb in zip(docs, golds):
+        for w in ws:
+            if len(w) < 1 or not w.strip():
+                continue
+            bucket = per_word.setdefault(w, {})
+            bucket[lb] = bucket.get(lb, 0) + 1
+
+    # 每个词挑 precision 最高的类别，达标才留下
+    best_of: dict[str, tuple[str, float, int]] = {}
+    for w, cnt in per_word.items():
+        total = sum(cnt.values())
+        if total < min_support:
+            continue
+        lb, c = max(cnt.items(), key=lambda kv: kv[1])
+        prec = c / total
+        if prec >= min_precision:
+            best_of[w] = (lb, prec, total)
+
+    covered: set[int] = set()
+    wrong: set[int] = set()
+    per_label_total: dict[str, int] = {}
+    per_label_hit: dict[str, int] = {}
+    for i, (ws, lb) in enumerate(zip(docs, golds)):
+        per_label_total[lb] = per_label_total.get(lb, 0) + 1
+        hit_ok = False
+        hit_bad = False
+        for w in ws:
+            rule = best_of.get(w)
+            if not rule:
+                continue
+            if rule[0] == lb:
+                hit_ok = True
+            else:
+                hit_bad = True
+        if hit_ok:
+            covered.add(i)
+            per_label_hit[lb] = per_label_hit.get(lb, 0) + 1
+        elif hit_bad:
+            wrong.add(i)
+
+    per_label = {
+        lb: per_label_hit.get(lb, 0) / tot for lb, tot in per_label_total.items() if tot
+    }
+    return (
+        len(covered) / n if n else 0.0,
+        {lb: round(v, 3) for lb, v in sorted(per_label.items())},
+        len(wrong) / n if n else 0.0,
+    )
 
 
 def logreg_baseline(samples: list[Sample], labels: list[str]) -> float:
@@ -223,9 +307,13 @@ def check(
             report.teacher_accuracy = teacher_accuracy(teacher, pool, labels)
 
     report.baseline = logreg_baseline(samples, labels)
+    report.rule_reach, report.rule_reach_by_label, _ = rule_reachability(samples, labels)
     report.est_cost = report.est_calls * TOKENS_PER_CALL / 1000 * PRICE_PER_1K_TOKENS
 
-    c, e, a, b = report.consistency, report.entropy, report.teacher_accuracy, report.baseline
+    c, e, a, b, r = (
+        report.consistency, report.entropy, report.teacher_accuracy,
+        report.baseline, report.rule_reach,
+    )
 
     # ── 劝退条件 ────────────────────────────────────────────────
     if c is not None and c < CONSISTENCY_WARN:
@@ -246,6 +334,19 @@ def check(
             f"老师准确率仅 {a:.1%}，低于 {TEACHER_ACC_WARN:.0%} 门槛——"
             f"固化上限就是这个数，规则再准也追不上一个判错的老师。"
         )
+    # rule_reach 只作为参考信息，不参与 verdict 判定。
+    #
+    # 为什么不当判据：实测三个任务，这个估算器双向失真——
+    #   微博情感   估 48.5% → 实测 83.0%（低估：规则用「嘻嘻 -泪」这类
+    #              否定条件把 0.85 的单字精度抬到 0.95，估算器看不见 AND/NOT）
+    #   电商类目   估 61.1% → 实测 40.4%（高估：「屏幕」在手机/平板/计算机
+    #              三类通用，估算器按最高精度归类，没算跨类投票冲突）
+    #   电商情感   估 28.2% → 实测 24.4%（接近：确实没有任何强词）
+    #
+    # 所以它只能回答一个问题：**有没有至少一个词能单独达到 95% 精度**。
+    # 低到 20% 以下基本等于「一个强词都没有」，那是明确的坏信号；
+    # 其余情况必须靠小规模 fit 实测。
+
     if b is not None and b < BASELINE_WARN:
         report.verdict = "stop"
         report.reasons.append(f"逻辑回归基线仅 {b:.1%}，决策边界远超词级规则能表达的范围。")
