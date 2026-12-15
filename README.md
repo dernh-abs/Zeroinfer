@@ -30,7 +30,7 @@ ZeroInfer 同时提供 CLI 和 Windows 本地 GUI。GUI 支持自然语言对话
 
 其余界面截图见 `03-演示素材/gui/`（含改版前对比）。快捷键：`F1` / `F2` / `F3` 切换步骤，`F4` 打开对话助手。
 
-GUI 默认连本机 Ollama 的 `qwen2.5:7b`，也支持任意 OpenAI 兼容端点。模型权重不随 exe 打包，原始数据集不提交仓库，数据目录只保留转换脚本与来源说明。
+模型配置不预填：把 `02-项目原型/zeroinfer.env.example` 复制为 `zeroinfer.env`，填好模型名 / 兼容地址 / API Key（任何 OpenAI 兼容端点都行），或在 GUI 里展开「自定义模型地址与 API Key」自行填写。模型权重不随 exe 打包，原始数据集不提交仓库，数据目录只保留转换脚本与来源说明。
 
 > 开发者备注：从源码跑 GUI 或重新构建 exe，请用项目自带的 `02-项目原型/.venv`（Python 3.12，
 > 已装好 tkinter 8.6 / scikit-learn / jieba / numpy / PyInstaller）：
@@ -266,25 +266,28 @@ GUI 默认连本机 Ollama 的 `qwen2.5:7b`，也支持任意 OpenAI 兼容端�
 
 ### 怎么跑
 
+**先填模型配置**（代码不内置默认模型）：复制 `02-项目原型/zeroinfer.env.example` 为 `zeroinfer.env`，填三项即可，CLI 和 GUI 都会自动读取：
+
+```
+ZEROINFER_TEACHER=your-model-name
+ZEROINFER_BASE_URL=https://api.example.com/v1
+ZEROINFER_API_KEY=sk-xxxx
+```
+
+也可以不建文件，直接用环境变量（`set ZEROINFER_BASE_URL=...`）或命令行参数（`--teacher / --base-url / --api-key`）。优先级：命令行 > 环境变量 > zeroinfer.env。
+
 ```bash
 cd 02-项目原型
 
 # 未标注数据先生成老师预标注草稿；人工检查并把每行 review_status 改为 approved
-python -m zeroinfer.cli annotate inbox.jsonl --labels "退款,物流,故障,其他" --teacher qwen2.5:7b --out reviewed.jsonl
+python -m zeroinfer.cli annotate inbox.jsonl --labels "退款,物流,故障,其他" --out reviewed.jsonl
 
-# fit 仅接受已确认的标签
+# fit 仅接受已确认的标签（老师模型从配置读）
 python -m zeroinfer.cli fit reviewed.jsonl --label-field label --out rules.py
 
-# 离线模拟（无需任何 key）
+# 离线冒烟（不需要任何模型配置）
 python -m zeroinfer.cli check ../04-数据/tickets.jsonl --label-field label --teacher mock
-
-# 本地 Ollama
-set ZEROINFER_BASE_URL=http://localhost:11434/v1
-set ZEROINFER_API_KEY=ollama
-python -m zeroinfer.cli check ../04-数据/tnews_dev.jsonl --label-field label --teacher qwen2.5:7b
 ```
-
-云端模型同理，换 `ZEROINFER_BASE_URL` 和 key 即可。
 
 ### 数据来源
 

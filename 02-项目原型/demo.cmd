@@ -4,8 +4,12 @@ title ZeroInfer 演示 · 每步跑完按任意键继续，方便截图
 cd /d "%~dp0"
 
 set "PYTHONIOENCODING=gbk"
-set "ZEROINFER_BASE_URL=http://localhost:11434/v1"
-set "ZEROINFER_API_KEY=ollama"
+rem 模型配置不内置默认：复制 zeroinfer.env.example 为 zeroinfer.env 填写模型名/地址/Key，脚本会自动读取
+if not exist "%~dp0zeroinfer.env" (
+  echo [!] 未找到 zeroinfer.env：需要老师模型的步骤会跳过老师或走离线。
+  echo     复制 zeroinfer.env.example 为 zeroinfer.env 填好即可。
+  echo.
+)
 
 rem ── 定位 Python ────────────────────────────────────────────
 rem 顺序很重要：WindowsApps 下的 python.exe 是应用商店存根，
@@ -52,7 +56,7 @@ echo ============================================================
 echo  [1/5] check  可行性检测：这个任务能不能固化成规则代码
 echo  截图要点：老师自一致性 / 老师准确率 / 逻辑回归基线 / 结论
 echo ============================================================
-"%PY%" -X utf8 -m zeroinfer.cli check ..\04-数据\tickets.jsonl --label-field label --teacher qwen2.5:7b --sample 120
+"%PY%" -X utf8 -m zeroinfer.cli check ..\04-数据\tickets.jsonl --label-field label --sample 120
 echo.
 pause
 cls

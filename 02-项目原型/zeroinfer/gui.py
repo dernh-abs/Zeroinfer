@@ -325,9 +325,13 @@ class ZeroInferGUI:
         self.text_field = tk.StringVar(value="text")
         self.label_field = tk.StringVar(value="label")
         self.labels = tk.StringVar()
-        self.teacher = tk.StringVar(value="qwen2.5:7b")
-        self.base_url = tk.StringVar(value="http://127.0.0.1:11434/v1")
-        self.api_key = tk.StringVar(value="ollama")
+        # 模型配置不内置默认值：从环境变量 / zeroinfer.env 读（模板见 zeroinfer.env.example）
+        from zeroinfer import config as cfg
+
+        cfg.load_env_file()
+        self.teacher = tk.StringVar(value=os.environ.get("ZEROINFER_TEACHER", ""))
+        self.base_url = tk.StringVar(value=os.environ.get("ZEROINFER_BASE_URL", ""))
+        self.api_key = tk.StringVar(value=os.environ.get("ZEROINFER_API_KEY", ""))
         self.rules_path = tk.StringVar()
         self.test_path = tk.StringVar()
         self.test_text_field = tk.StringVar(value="text")
@@ -708,7 +712,7 @@ class ZeroInferGUI:
         self.advanced_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             body,
-            text="自定义模型地址与 API Key（默认连本机 Ollama）",
+            text="自定义模型地址与 API Key（不预填，需自行填写；模板见 zeroinfer.env.example）",
             variable=self.advanced_var,
             command=self._toggle_advanced,
             bg=CARD,
@@ -1017,7 +1021,8 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
 字段：action、data_path、test_path、rules_path、output_path、labels、text。
 用户没有给出的字段留空字符串。不要编造不存在的路径。"""
             user = f"当前状态：{context}\n用户指令：{prompt}"
-            teacher = OpenAITeacher(self.teacher.get().strip(), self.base_url.get().strip(), self.api_key.get().strip(), 1)
+            m_teacher, m_base, m_key = self._model_config()
+            teacher = OpenAITeacher(m_teacher, m_base, m_key, 1)
             data = teacher._post({"model": teacher.model, "temperature": 0, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
             raw = (data["choices"][0]["message"].get("content") or "").strip()
             match = re.search(r"\{.*\}", raw, re.S)
@@ -1167,6 +1172,24 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
         canonical_label = (None if label_field == NO_LABEL else ("label" if Path(raw_path).suffix.lower() == ".csv" else label_field))
         return path, canonical_text, canonical_label
 
+    def _model_config(self) -> tuple[str, str, str]:
+        """读取模型配置。不内置默认模型——任一为空就报错，让使用者自己填。"""
+        teacher = self.teacher.get().strip()
+        base = self.base_url.get().strip()
+        key = self.api_key.get().strip()
+        missing = [
+            label
+            for label, value in (("模型名称", teacher), ("兼容地址", base), ("API Key", key))
+            if not value
+        ]
+        if missing:
+            raise ValueError(
+                "模型配置未填写完整（缺 " + "、".join(missing) + "）。\n"
+                "请展开「自定义模型地址与 API Key」填写；"
+                "或把 zeroinfer.env.example 复制为 zeroinfer.env 填好后重启。"
+            )
+        return teacher, base, key
+
     def _annotate(self, output_override: str | None = None) -> None:
         try:
             path, text_field, _label = self._ensure_fields()
@@ -1176,9 +1199,10 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             out = output_override or filedialog.asksaveasfilename(title="保存待复核标签", defaultextension=".jsonl", initialfile="annotated-review.jsonl", filetypes=(("JSONL", "*.jsonl"),))
             if not out:
                 return
-            args = ["annotate", str(path), "--text-field", text_field, "--labels", labels, "--teacher", self.teacher.get().strip(), "--base-url", self.base_url.get().strip(), "--concurrency", "4", "--out", out]
+            teacher, base, key = self._model_config()
+            args = ["annotate", str(path), "--text-field", text_field, "--labels", labels, "--teacher", teacher, "--base-url", base, "--concurrency", "4", "--out", out]
             self.pending_draft_path = Path(out)
-            self._run_cli(args, "生成预标注草稿", self.api_key.get())
+            self._run_cli(args, "生成预标注草稿", key)
         except Exception as exc:
             messagebox.showerror("无法预标注", str(exc), parent=self.root)
 
@@ -1194,10 +1218,11 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             path, text_field, label_field = self._ensure_fields()
             if not label_field:
                 raise ValueError("可行性检查需要带标签数据。请先生成预标注并人工复核。")
+            teacher, base, key = self._model_config()
             args = ["check", str(path), "--text-field", text_field, "--label-field", label_field,
-                    "--teacher", self.teacher.get().strip(), "--base-url", self.base_url.get().strip(),
+                    "--teacher", teacher, "--base-url", base,
                     "--concurrency", "4", "--sample", self.sample_count.get().strip()]
-            self._run_cli(args, "可行性检查", self.api_key.get())
+            self._run_cli(args, "可行性检查", key)
         except Exception as exc:
             messagebox.showerror("无法检查", str(exc), parent=self.root)
 
@@ -1213,12 +1238,14 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
             args = ["fit", str(path), "--text-field", text_field, "--label-field", label_field,
                     "--out", self.output_path.get().strip(), "--target-coverage", self.target_coverage.get().strip(),
                     "--min-precision", self.min_precision.get().strip()]
+            key = None
             if self.llm_rules.get():
-                args.extend(["--teacher", self.teacher.get().strip(), "--base-url", self.base_url.get().strip(), "--concurrency", "4"])
+                teacher, base, key = self._model_config()
+                args.extend(["--teacher", teacher, "--base-url", base, "--concurrency", "4"])
             else:
                 args.append("--no-llm-rules")
             self.rules_path.set(self.output_path.get().strip())
-            self._run_cli(args, "规则训练", self.api_key.get() if self.llm_rules.get() else None)
+            self._run_cli(args, "规则训练", key)
         except Exception as exc:
             messagebox.showerror("无法训练", str(exc), parent=self.root)
 
@@ -1279,17 +1306,21 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
 
         key = None
         if self.export_fallback.get():
+            try:
+                teacher, base, key = self._model_config()
+            except ValueError as exc:
+                messagebox.showerror("无法处理", str(exc), parent=self.root)
+                return
             args += [
                 "--fallback",
                 "teacher",
                 "--teacher",
-                self.teacher.get().strip(),
+                teacher,
                 "--base-url",
-                self.base_url.get().strip(),
+                base,
                 "--concurrency",
                 "4",
             ]
-            key = self.api_key.get().strip() or None
 
         self._run_cli(args, "一键处理并导出", key)
         self._append_log(f"结果会写到：{out}")
@@ -1328,9 +1359,11 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
         out = Path(self.output_path.get().strip())
         split = out.parent / f"{out.stem}-split"
 
-        teacher = self.teacher.get().strip()
-        base = self.base_url.get().strip()
-        key = self.api_key.get().strip() or None
+        try:
+            teacher, base, key = self._model_config()
+        except ValueError as exc:
+            messagebox.showerror("模型配置未完成", str(exc), parent=self.root)
+            return
         fit_extra = (
             ["--teacher", teacher, "--base-url", base, "--concurrency", "4"]
             if self.llm_rules.get()
@@ -1379,8 +1412,8 @@ action 必须是 load、annotate、check、fit、eval、predict 之一。
                     "--target-coverage", self.target_coverage.get().strip(), "--min-precision", self.min_precision.get().strip(), "--confusion"]
             key = None
             if with_teacher:
-                args.extend(["--teacher", self.teacher.get().strip(), "--base-url", self.base_url.get().strip(), "--concurrency", "4"])
-                key = self.api_key.get()
+                teacher_name, base, key = self._model_config()
+                args.extend(["--teacher", teacher_name, "--base-url", base, "--concurrency", "4"])
             self._run_cli(args, "独立测试评估", key)
         except Exception as exc:
             messagebox.showerror("无法评估", str(exc), parent=self.root)

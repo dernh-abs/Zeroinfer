@@ -69,9 +69,13 @@ class OpenAITeacher:
     ):
         self.name = model
         self.model = model
-        self.base_url = (
-            base_url or os.environ.get("ZEROINFER_BASE_URL") or "https://api.openai.com/v1"
-        ).rstrip("/")
+        resolved_base = (base_url or os.environ.get("ZEROINFER_BASE_URL") or "").strip().rstrip("/")
+        if not resolved_base:
+            raise RuntimeError(
+                "未配置模型服务地址（base_url）。代码里没有默认模型：请传 --base-url，"
+                "或设置环境变量 ZEROINFER_BASE_URL，或复制 zeroinfer.env.example 为 zeroinfer.env 后填写。"
+            )
+        self.base_url = resolved_base
         self.api_key = api_key or os.environ.get("ZEROINFER_API_KEY")
         self.concurrency = max(1, concurrency)
         self.parse_failures: list[str] = []  # 记录解析失败的原文，供排查
@@ -316,7 +320,7 @@ def build_teacher(
     if not key:
         raise RuntimeError(
             "未找到 API key。请设置环境变量 ZEROINFER_API_KEY，或用 --api-key 传入。\n"
-            "本地 Ollama 可以随便填：set ZEROINFER_API_KEY=ollama\n"
+            "配置模板见 02-项目原型/zeroinfer.env.example（复制为 zeroinfer.env 后填写）。\n"
             "只想验证流程可以改用 --teacher mock。"
         )
     return OpenAITeacher(model=spec, base_url=base_url, api_key=key, concurrency=concurrency)

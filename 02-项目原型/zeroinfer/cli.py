@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import audit as au
+from . import config as cfg
 from . import dataset as ds
 from . import feasibility as fz
 from .teacher import build_teacher
@@ -1259,8 +1260,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 模型配置不内置默认值：从环境变量 / zeroinfer.env 读（模板见 zeroinfer.env.example）
+    cfg.load_env_file()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "teacher", None) is None:
+        args.teacher = cfg.env_or_none("ZEROINFER_TEACHER")
     return args.func(args)
 
 
