@@ -1186,7 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.85,
         help=(
-            "规则置信度的 Wilson 下界门槛。0.85 = 有 95% 把握认为该规则准确率≥85%%；"
+            "规则置信度的 Wilson 下界门槛。0.85 = 有 95%% 把握认为该规则准确率≥85%%；"
             "降到 0.60 会让 70%% 准确率的垃圾规则混进规则集"
         ),
     )
