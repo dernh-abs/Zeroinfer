@@ -1,0 +1,148 @@
+[
+  {
+    "dataset": "weibo_senti",
+    "n": 150,
+    "labels": [
+      "正面",
+      "负面"
+    ],
+    "gen": {
+      "acc": 0.8333,
+      "sec": 12.83,
+      "fail": 0,
+      "calls": 150
+    },
+    "jev": {
+      "acc": 0.88,
+      "sec": 9.92,
+      "empty": 0,
+      "calls": 150,
+      "ent_right": 0.0207,
+      "ent_wrong": 0.0832,
+      "n_right": 132,
+      "n_wrong": 18,
+      "avg_max_prob": 0.99
+    }
+  },
+  {
+    "dataset": "shopping_senti",
+    "n": 150,
+    "labels": [
+      "正面",
+      "负面"
+    ],
+    "gen": {
+      "acc": 0.9267,
+      "sec": 12.41,
+      "fail": 0,
+      "calls": 150
+    },
+    "jev": {
+      "acc": 0.9333,
+      "sec": 9.75,
+      "empty": 0,
+      "calls": 150,
+      "ent_right": 0.0017,
+      "ent_wrong": 0.0045,
+      "n_right": 140,
+      "n_wrong": 10,
+      "avg_max_prob": 1.0
+    }
+  },
+  {
+    "dataset": "hotel_senti",
+    "n": 150,
+    "labels": [
+      "正面",
+      "负面"
+    ],
+    "gen": {
+      "acc": 0.9067,
+      "sec": 15.37,
+      "fail": 0,
+      "calls": 150
+    },
+    "jev": {
+      "acc": 0.9133,
+      "sec": 12.55,
+      "empty": 0,
+      "calls": 150,
+      "ent_right": 0.0111,
+      "ent_wrong": 0.101,
+      "n_right": 137,
+      "n_wrong": 13,
+      "avg_max_prob": 0.991
+    }
+  },
+  {
+    "dataset": "shopping_10cats",
+    "n": 150,
+    "labels": [
+      "书籍",
+      "平板",
+      "手机",
+      "水果",
+      "洗发水",
+      "热水器",
+      "蒙牛",
+      "衣服",
+      "计算机",
+      "酒店"
+    ],
+    "gen": {
+      "acc": 0.6667,
+      "sec": 13.48,
+      "fail": 6,
+      "calls": 150
+    },
+    "jev": {
+      "acc": 0.6667,
+      "sec": 9.47,
+      "empty": 0,
+      "calls": 150,
+      "ent_right": 0.0686,
+      "ent_wrong": 0.5274,
+      "n_right": 100,
+      "n_wrong": 50,
+      "avg_max_prob": 0.918
+    }
+  },
+  {
+    "dataset": "tnews_dev",
+    "n": 150,
+    "labels": [
+      "体育",
+      "军事",
+      "农业",
+      "国际",
+      "娱乐",
+      "房产",
+      "故事",
+      "教育",
+      "文化",
+      "旅游",
+      "汽车",
+      "游戏",
+      "科技",
+      "证券",
+      "财经"
+    ],
+    "gen": {
+      "acc": 0.52,
+      "sec": 12.38,
+      "fail": 6,
+      "calls": 150
+    },
+    "jev": {
+      "acc": 0.5,
+      "sec": 8.65,
+      "empty": 0,
+      "calls": 150,
+      "ent_right": 0.1887,
+      "ent_wrong": 0.2779,
+      "n_right": 75,
+      "n_wrong": 75,
+      "avg_max_prob": 0.91
+    }
+  }
+]

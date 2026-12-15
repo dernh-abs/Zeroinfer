@@ -261,6 +261,96 @@ def fig_seed_spread() -> None:
     print("saved fig_seed_spread.png")
 
 
+def fig_jev_compare() -> None:
+    """生成式标注 vs Jev 模式（读概率）在 5 个数据集上的对照。"""
+    res = json.loads((ROOT / "04-数据" / "jev_results.json").read_text(encoding="utf-8"))
+    short = {
+        "weibo_senti": "微博情感\n(2类)",
+        "shopping_senti": "电商情感\n(2类)",
+        "hotel_senti": "酒店评论\n(2类)",
+        "shopping_10cats": "电商类目\n(10类)",
+        "tnews_dev": "TNEWS\n(15类)",
+    }
+    names = [short[r["dataset"]] for r in res]
+    xs = list(range(len(res)))
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.2, 7.0), dpi=170)
+    w = 0.38
+
+    # (a) 准确率
+    ax = axes[0][0]
+    ga = [r["gen"]["acc"] * 100 for r in res]
+    ja = [r["jev"]["acc"] * 100 for r in res]
+    ax.bar([i - w / 2 for i in xs], ga, w, color=GREY, label="生成式标注")
+    ax.bar([i + w / 2 for i in xs], ja, w, color=BLUE, label="Jev 概率模式")
+    for i, (g, j) in enumerate(zip(ga, ja)):
+        ax.text(i - w / 2, g + 1.2, f"{g:.0f}", ha="center", fontsize=7.5, color="#475569")
+        ax.text(i + w / 2, j + 1.2, f"{j:.0f}", ha="center", fontsize=7.5, color=DARK)
+    ax.set_ylim(0, 108)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(names, fontsize=8)
+    ax.set_ylabel("准确率（%）", fontsize=9.5)
+    ax.set_title("(a) 准确率：两种方式基本持平", fontsize=10.5, color=DARK)
+    ax.legend(fontsize=7.5, frameon=False, loc="upper right")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+
+    # (b) 输出越界 / 解析失败次数
+    ax = axes[0][1]
+    gf = [r["gen"]["fail"] for r in res]
+    jf = [r["jev"]["empty"] for r in res]
+    ax.bar([i - w / 2 for i in xs], gf, w, color=ORANGE, label="生成式：输出不匹配候选类")
+    ax.bar([i + w / 2 for i in xs], jf, w, color=BLUE, label="Jev：读不到候选 token")
+    for i, v in enumerate(gf):
+        ax.text(i - w / 2, v + 0.15, str(v), ha="center", fontsize=8, color="#7c2d12")
+    ax.set_ylim(0, 8)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(names, fontsize=8)
+    ax.set_ylabel("次数（150 条中）", fontsize=9.5)
+    ax.set_title("(b) 越界输出：生成式在 10/15 类上共 12 次，Jev 为 0", fontsize=10.5, color=DARK)
+    ax.legend(fontsize=7.5, frameon=False, loc="upper right")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+
+    # (c) 耗时
+    ax = axes[1][0]
+    gt = [r["gen"]["sec"] for r in res]
+    jt = [r["jev"]["sec"] for r in res]
+    ax.bar([i - w / 2 for i in xs], gt, w, color=GREY, label=f"生成式（合计 {sum(gt):.0f}s）")
+    ax.bar([i + w / 2 for i in xs], jt, w, color=BLUE, label=f"Jev（合计 {sum(jt):.0f}s）")
+    for i, (g, j) in enumerate(zip(gt, jt)):
+        ax.text(i - w / 2, g + 0.4, f"{g:.1f}", ha="center", fontsize=7.5, color="#475569")
+        ax.text(i + w / 2, j + 0.4, f"{j:.1f}", ha="center", fontsize=7.5, color=DARK)
+    ax.set_ylim(0, max(gt) + 3)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(names, fontsize=8)
+    ax.set_ylabel("耗时（秒）", fontsize=9.5)
+    ax.set_title("(c) 耗时：Jev 只生成 1 个 token，5 组共省约 24%", fontsize=10.5, color=DARK)
+    ax.legend(fontsize=7.5, frameon=False, loc="upper right")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+
+    # (d) 熵：判对 vs 判错
+    ax = axes[1][1]
+    er = [r["jev"]["ent_right"] for r in res]
+    ew = [r["jev"]["ent_wrong"] for r in res]
+    ax.bar([i - w / 2 for i in xs], er, w, color=GREY, label="判对样本的平均熵")
+    ax.bar([i + w / 2 for i in xs], ew, w, color=ORANGE, label="判错样本的平均熵")
+    for i, (a, b) in enumerate(zip(er, ew)):
+        ax.text(i - w / 2, a + 0.012, f"{a:.3f}", ha="center", fontsize=7, color="#475569")
+        ax.text(i + w / 2, b + 0.012, f"{b:.3f}", ha="center", fontsize=7, color="#7c2d12")
+    ax.set_ylim(0, max(ew) * 1.28)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(names, fontsize=8)
+    ax.set_ylabel("归一化熵", fontsize=9.5)
+    ax.set_title("(d) 概率熵：4/5 数据集判错时熵更高，可作预警", fontsize=10.5, color=DARK)
+    ax.legend(fontsize=7.5, frameon=False, loc="upper left")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+
+    fig.suptitle("生成式标注 vs Jev 概率模式（qwen2.5:7b，每个数据集 150 条分层样本）", fontsize=13, color=DARK)
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+    fig.savefig(OUT / "fig_jev_compare.png", facecolor="white")
+    plt.close(fig)
+    print("saved fig_jev_compare.png")
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     fig_decision_curve()
@@ -268,6 +358,7 @@ def main() -> int:
     fig_sota_compare()
     fig_dataset_matrix()
     fig_seed_spread()
+    fig_jev_compare()
     return 0
 
 
