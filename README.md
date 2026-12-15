@@ -11,7 +11,7 @@
 ZeroInfer 同时提供 CLI 和 Windows 本地 GUI。GUI 支持自然语言对话控制：
 模型把「检查这份数据」「训练规则」「评估测试集」等指令转成受控动作，实际仍调用同一套 CLI 与算法。
 
-- **Windows GUI 下载**：[ZeroInfer v0.1.0 Release](https://github.com/dernh-abs/Zeroinfer/releases/tag/v0.1.0)
+- **Windows GUI 下载**：[ZeroInfer v0.2.0 Release](https://github.com/dernh-abs/Zeroinfer/releases/tag/v0.2.0)
   单文件 exe 99.2 MB，附 sha256 校验值，**下载即用，无需构建**
 - GUI 构建说明：`02-项目原型/build_windows.ps1`（需重建时用）
 - GUI 使用说明：`02-项目原型/GUI使用说明.md`
