@@ -14,20 +14,22 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 ENV_FILE_NAME = "zeroinfer.env"
 
 
 def find_env_file() -> Path | None:
-    """从当前目录往上级找 zeroinfer.env；找不到再看包所在项目目录。"""
+    """从当前目录往上级找 zeroinfer.env；再找 exe 所在目录与项目目录。"""
     here = Path.cwd().resolve()
-    for d in (here, *here.parents[:4]):
-        p = d / ENV_FILE_NAME
+    candidates = [d / ENV_FILE_NAME for d in (here, *here.parents[:4])]
+    candidates.append(Path(sys.executable).resolve().parent / ENV_FILE_NAME)
+    candidates.append(Path(__file__).resolve().parent.parent / ENV_FILE_NAME)
+    for p in candidates:
         if p.is_file():
             return p
-    p = Path(__file__).resolve().parent.parent / ENV_FILE_NAME
-    return p if p.is_file() else None
+    return None
 
 
 def load_env_file(path: Path | None = None) -> Path | None:
